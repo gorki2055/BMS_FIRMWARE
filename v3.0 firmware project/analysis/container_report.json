@@ -1,0 +1,376 @@
+{
+  "input_filename": "7494.005311.SPB24-DVC24-006-1010-A05.唯电双电21s70AhNCM.CAN(250k).V3.0.DL.260729.DBA562CB.hex",
+  "input_size_bytes": 238687,
+  "file_crc32": "0xDBA562CB",
+  "expected_crc32_token": "DBA562CB",
+  "crc32_match": true,
+  "declared_payload_size": 117504,
+  "app_size_bytes": 117440,
+  "app_flash_range": "0x08008000..0x08024ABF",
+  "free_flash_gap": "0x08024AC0..0x08027FFF",
+  "free_flash_bytes": 13632,
+  "header_model_id": "SPB_BMS_ID:7347-SPB24-DVC24-006-1010-A22",
+  "header_sum32": "0x00BB6586",
+  "calc_sum32": "0x00BB6586",
+  "sum32_match": true,
+  "roundtrip_repack_exact": true,
+  "vectors": {
+    "initial_msp": "0x20023D10",
+    "reset_handler": "0x080081B1",
+    "default_irq_handler": "0x080081CB",
+    "active_vectors": [
+      {
+        "slot": 0,
+        "offset": "0x000",
+        "name": "Initial_MSP",
+        "raw": "0x20023D10",
+        "addr": "0x20023D10",
+        "addr_int": 537017616
+      },
+      {
+        "slot": 1,
+        "offset": "0x004",
+        "name": "Reset_Handler",
+        "raw": "0x080081B1",
+        "addr": "0x080081B0",
+        "addr_int": 134250928
+      },
+      {
+        "slot": 2,
+        "offset": "0x008",
+        "name": "NMI_Handler",
+        "raw": "0x08017DED",
+        "addr": "0x08017DEC",
+        "addr_int": 134315500
+      },
+      {
+        "slot": 3,
+        "offset": "0x00C",
+        "name": "HardFault_Handler",
+        "raw": "0x08011691",
+        "addr": "0x08011690",
+        "addr_int": 134289040
+      },
+      {
+        "slot": 4,
+        "offset": "0x010",
+        "name": "MemManage_Handler",
+        "raw": "0x08017C61",
+        "addr": "0x08017C60",
+        "addr_int": 134315104
+      },
+      {
+        "slot": 5,
+        "offset": "0x014",
+        "name": "BusFault_Handler",
+        "raw": "0x0800A779",
+        "addr": "0x0800A778",
+        "addr_int": 134260600
+      },
+      {
+        "slot": 6,
+        "offset": "0x018",
+        "name": "UsageFault_Handler",
+        "raw": "0x08021B3D",
+        "addr": "0x08021B3C",
+        "addr_int": 134355772
+      },
+      {
+        "slot": 7,
+        "offset": "0x01C",
+        "name": "IRQ_-9",
+        "raw": "0x00000000",
+        "addr": "0x00000000",
+        "addr_int": 0
+      },
+      {
+        "slot": 8,
+        "offset": "0x020",
+        "name": "IRQ_-8",
+        "raw": "0x00000000",
+        "addr": "0x00000000",
+        "addr_int": 0
+      },
+      {
+        "slot": 9,
+        "offset": "0x024",
+        "name": "IRQ_-7",
+        "raw": "0x00000000",
+        "addr": "0x00000000",
+        "addr_int": 0
+      },
+      {
+        "slot": 10,
+        "offset": "0x028",
+        "name": "IRQ_-6",
+        "raw": "0x00000000",
+        "addr": "0x00000000",
+        "addr_int": 0
+      },
+      {
+        "slot": 11,
+        "offset": "0x02C",
+        "name": "SVC_Handler",
+        "raw": "0x08019FFD",
+        "addr": "0x08019FFC",
+        "addr_int": 134324220
+      },
+      {
+        "slot": 12,
+        "offset": "0x030",
+        "name": "DebugMon_Handler",
+        "raw": "0x0800DC8D",
+        "addr": "0x0800DC8C",
+        "addr_int": 134274188
+      },
+      {
+        "slot": 13,
+        "offset": "0x034",
+        "name": "IRQ_-3",
+        "raw": "0x00000000",
+        "addr": "0x00000000",
+        "addr_int": 0
+      },
+      {
+        "slot": 14,
+        "offset": "0x038",
+        "name": "PendSV_Handler",
+        "raw": "0x080081C7",
+        "addr": "0x080081C6",
+        "addr_int": 134250950
+      },
+      {
+        "slot": 15,
+        "offset": "0x03C",
+        "name": "SysTick_Handler",
+        "raw": "0x080200D9",
+        "addr": "0x080200D8",
+        "addr_int": 134349016
+      },
+      {
+        "slot": 19,
+        "offset": "0x04C",
+        "name": "RTC_IRQHandler",
+        "raw": "0x08018CD9",
+        "addr": "0x08018CD8",
+        "addr_int": 134319320
+      },
+      {
+        "slot": 22,
+        "offset": "0x058",
+        "name": "EXTI0_IRQHandler",
+        "raw": "0x0800F641",
+        "addr": "0x0800F640",
+        "addr_int": 134280768
+      },
+      {
+        "slot": 23,
+        "offset": "0x05C",
+        "name": "EXTI1_IRQHandler",
+        "raw": "0x0800F677",
+        "addr": "0x0800F676",
+        "addr_int": 134280822
+      },
+      {
+        "slot": 24,
+        "offset": "0x060",
+        "name": "EXTI2_IRQHandler",
+        "raw": "0x0800F67D",
+        "addr": "0x0800F67C",
+        "addr_int": 134280828
+      },
+      {
+        "slot": 25,
+        "offset": "0x064",
+        "name": "EXTI3_IRQHandler",
+        "raw": "0x0800F683",
+        "addr": "0x0800F682",
+        "addr_int": 134280834
+      },
+      {
+        "slot": 26,
+        "offset": "0x068",
+        "name": "EXTI4_IRQHandler",
+        "raw": "0x0800F689",
+        "addr": "0x0800F688",
+        "addr_int": 134280840
+      },
+      {
+        "slot": 36,
+        "offset": "0x090",
+        "name": "CAN1_TX_IRQHandler",
+        "raw": "0x080213F5",
+        "addr": "0x080213F4",
+        "addr_int": 134353908
+      },
+      {
+        "slot": 39,
+        "offset": "0x09C",
+        "name": "CAN1_SCE_IRQHandler",
+        "raw": "0x0800F68F",
+        "addr": "0x0800F68E",
+        "addr_int": 134280846
+      },
+      {
+        "slot": 44,
+        "offset": "0x0B0",
+        "name": "TIM1_CC_IRQHandler",
+        "raw": "0x08020475",
+        "addr": "0x08020474",
+        "addr_int": 134349940
+      },
+      {
+        "slot": 45,
+        "offset": "0x0B4",
+        "name": "TIM2_IRQHandler",
+        "raw": "0x0802048D",
+        "addr": "0x0802048C",
+        "addr_int": 134349964
+      },
+      {
+        "slot": 53,
+        "offset": "0x0D4",
+        "name": "SPI2_IRQHandler",
+        "raw": "0x08021239",
+        "addr": "0x08021238",
+        "addr_int": 134353464
+      },
+      {
+        "slot": 54,
+        "offset": "0x0D8",
+        "name": "USART1_IRQHandler",
+        "raw": "0x08021281",
+        "addr": "0x08021280",
+        "addr_int": 134353536
+      },
+      {
+        "slot": 55,
+        "offset": "0x0DC",
+        "name": "USART2_IRQHandler",
+        "raw": "0x080212C9",
+        "addr": "0x080212C8",
+        "addr_int": 134353608
+      },
+      {
+        "slot": 56,
+        "offset": "0x0E0",
+        "name": "USART3_IRQHandler",
+        "raw": "0x0800F647",
+        "addr": "0x0800F646",
+        "addr_int": 134280774
+      },
+      {
+        "slot": 57,
+        "offset": "0x0E4",
+        "name": "EXTI15_10_IRQHandler",
+        "raw": "0x08018939",
+        "addr": "0x08018938",
+        "addr_int": 134318392
+      },
+      {
+        "slot": 68,
+        "offset": "0x110",
+        "name": "UART5_IRQHandler",
+        "raw": "0x08020AF1",
+        "addr": "0x08020AF0",
+        "addr_int": 134351600
+      },
+      {
+        "slot": 80,
+        "offset": "0x140",
+        "name": "CAN2_RX1_IRQHandler",
+        "raw": "0x0800A955",
+        "addr": "0x0800A954",
+        "addr_int": 134261076
+      }
+    ]
+  },
+  "region_table_addr": "0x080244AC",
+  "regions": [
+    {
+      "index": 0,
+      "src_addr": "0x080244DC",
+      "dst_addr": "0x20020000",
+      "size_bytes": 3000,
+      "size_hex": "0x00000BB8",
+      "fn_addr": "0x08008820"
+    },
+    {
+      "index": 1,
+      "src_addr": "0x08024A58",
+      "dst_addr": "0x20000000",
+      "size_bytes": 6040,
+      "size_hex": "0x00001798",
+      "fn_addr": "0x08008820"
+    },
+    {
+      "index": 2,
+      "src_addr": "0x08024A58",
+      "dst_addr": "0x20020BB8",
+      "size_bytes": 12632,
+      "size_hex": "0x00003158",
+      "fn_addr": "0x08023BFC"
+    }
+  ],
+  "strings_diff": {
+    "v30_only": [
+      " 333?q",
+      " 7494.005311.A05.260729",
+      " p xd(",
+      " p`p/x",
+      " q`p/x",
+      "\"2p~N0p~N1p~N1p~N0p~N0p",
+      "\"2p~N0p~N2p~J",
+      "##pxLd##pxK",
+      "%5p|N5p|M(p",
+      "%5p|N5p|M(p|N",
+      "(O !8F",
+      "*@,qlq",
+      ":p^Ld#^N",
+      ";p^Ld#^N",
+      "@]L&x]Ln",
+      "AtpGB|R",
+      "BtB|1*",
+      "NLOMON",
+      "PGM-x-",
+      "PJM-x-",
+      "XMYIYH",
+      "`KF@F;",
+      "lrAHBh",
+      "lw,whx",
+      "pnO?x/",
+      "pxLP##pwK",
+      "rb{!{H ",
+      "x(1)qMI",
+      "x(1iqLI",
+      "xaKbJL",
+      "zDfff?"
+    ],
+    "v28_only": [
+      " 333?A",
+      " 333?d",
+      " 333@\\",
+      " 6495.004615.A22.260316",
+      " fff?T#",
+      "\"\"ptLd\"\"psJ",
+      "##p{L p{L#p{K",
+      "#;pzO8pzO9pzO9pzO8pzO8p",
+      "&>pxO>pxN0pxN4pxN4pxL p",
+      "'L   a",
+      "(0hqHH",
+      ".`LaIaK",
+      "@EL$x,",
+      "@IL$x,",
+      "M LLMMMN",
+      "SMTITH",
+      "`r`z2(",
+      "a `\"`%`",
+      "ea   a",
+      "lr7IJh",
+      "psLP\"\"psJ",
+      "rj{){H ",
+      "wlw,qlq",
+      "zDfff?`"
+    ]
+  }
+}

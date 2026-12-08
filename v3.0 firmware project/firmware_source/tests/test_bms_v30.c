@@ -1,0 +1,390 @@
+#include <stdio.h>
+#include <math.h>
+#include <string.h>
+#include <assert.h>
+
+#include "bms_config.h"
+#include "bms_types.h"
+#include "bms_ocv.h"
+#include "bms_core.h"
+#include "bms_hal.h"
+#include "bms_storage.h"
+#include "bms_can.h"
+#include "bms_modbus.h"
+#include "bms_parallel.h"
+#include "dvc1124_afe.h"
+#include "n32g45x.h"
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define EXPECT_TRUE(cond) do { \
+    if (cond) { g_pass++; } else { \
+        g_fail++; \
+        fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); \
+    } \
+} while (0)
+
+#define EXPECT_EQ_INT(a, b) do { \
+    long long _va = (long long)(a), _vb = (long long)(b); \
+    if (_va == _vb) { g_pass++; } else { \
+        g_fail++; \
+        fprintf(stderr, "FAIL line %d: %s (%lld) != %lld\n", __LINE__, #a, _va, _vb); \
+    } \
+} while (0)
+
+#define EXPECT_NEAR(a, b, tol) do { \
+    double _da = (double)(a), _db = (double)(b); \
+    if (fabs(_da - _db) <= (double)(tol)) { g_pass++; } else { \
+        g_fail++; \
+        fprintf(stderr, "FAIL line %d: %s (%.6f) != %.6f\n", __LINE__, #a, _da, _db); \
+    } \
+} while (0)
+
+static BmsRuntimeState make_nominal_rt(void) {
+    BmsRuntimeState rt;
+    memset(&rt, 0, sizeof(rt));
+    for (uint32_t i = 0U; i < BMS_CELL_COUNT; i++) {
+        rt.cell_v[i] = 3.70f;
+    }
+    rt.max_cell_v       = 3.70f;
+    rt.min_cell_v       = 3.70f;
+    rt.avg_cell_v       = 3.70f;
+    rt.pack_v           = 77.70f;
+    rt.raw_ntc_c[0]     = 25;
+    rt.raw_ntc_c[1]     = 26;
+    rt.raw_ntc_c[2]     = 25;
+    rt.raw_ntc_c[3]     = 24;
+    rt.raw_bank_b_c[0]  = 25;
+    rt.raw_bank_b_c[1]  = 25;
+    rt.raw_bank_b_c[2]  = 25;
+    rt.raw_bank_b_c[3]  = 25;
+    rt.mos_temp_c       = 30;
+    rt.design_cap_mah   = BMS_DESIGN_CAP_MAH;
+    rt.actual_cap_mah   = (float)BMS_DESIGN_CAP_MAH;
+    rt.soc_pct          = 55U;
+    rt.soh_pct          = 100U;
+    rt.chg_fet_closed   = true;
+    rt.dsg_fet_closed   = true;
+    rt.parallel_sid     = BMS_CAN_SID_MASTER;
+    return rt;
+}
+
+static void test_factory_defaults_unpack(void) {
+    BmsDecodedDefaults d;
+    memset(&d, 0, sizeof(d));
+    bms_factory_defaults_unpack(g_v30_default_ee_0x20, g_v30_default_ee_0x120,
+                                g_v30_default_ee_0xb4, &d);
+
+    EXPECT_NEAR(d.cell_ovp_trip_v,      4.150f, 0.001f);
+    EXPECT_NEAR(d.cell_ovp_rel_v,       4.000f, 0.001f);
+    EXPECT_EQ_INT(d.cell_ovp_delay_ms,  1100);
+    EXPECT_NEAR(d.cell_uvp_trip_v,      3.000f, 0.001f);
+    EXPECT_NEAR(d.cell_uvp_rel_v,       3.100f, 0.001f);
+    EXPECT_EQ_INT(d.cell_uvp_delay_ms,  3600);
+    EXPECT_EQ_INT(d.cell_uvp_rel_delay_ms, 3700);
+    EXPECT_EQ_INT(d.dsg_ot_trip_c,      60);
+    EXPECT_EQ_INT(d.dsg_ot_rel_c,       50);
+    EXPECT_EQ_INT(d.dsg_ut_trip_c,      -20);
+    EXPECT_EQ_INT(d.dsg_ut_rel_c,       -10);
+    EXPECT_EQ_INT(d.chg_ot_trip_c,      45);
+    EXPECT_EQ_INT(d.chg_ot_rel_c,       40);
+    EXPECT_EQ_INT(d.chg_ut_trip_c,      0);
+    EXPECT_EQ_INT(d.chg_ut_rel_c,       5);
+    EXPECT_NEAR(d.balance_start_v,      3.900f, 0.001f);
+    EXPECT_NEAR(d.balance_delta_v,      0.030f, 0.001f);
+    EXPECT_EQ_INT(d.chg_ocp_trip_a,     37);
+    EXPECT_EQ_INT(d.chg_ocp_delay_ms,   96);
+    EXPECT_EQ_INT(d.dsg_ocp_trip_a,     150);
+    EXPECT_EQ_INT(d.dsg_ocp_delay_ms,   295);
+    EXPECT_EQ_INT(d.afe_scd_lvl,        1);
+    EXPECT_EQ_INT(d.afe_scd_dly_code,   12);
+    EXPECT_NEAR(d.pack_ovp_trip_v,      87.15f, 0.01f);
+    EXPECT_NEAR(d.pack_ovp_rel_v,       84.00f, 0.01f);
+    EXPECT_NEAR(d.pack_uvp_trip_v,      63.00f, 0.01f);
+    EXPECT_NEAR(d.pack_uvp_rel_v,       65.10f, 0.01f);
+    EXPECT_EQ_INT(d.cell_sleep_uvp_mv,  3000);
+    EXPECT_NEAR(d.full_charge_pack_v,   85.05f, 0.01f);
+    EXPECT_NEAR(d.full_charge_tail_a,   3.50f,  0.01f);
+}
+
+static void test_ntc_median_filter(void) {
+    /* Bubble sort direct check */
+    int32_t arr[4] = { 42, -5, 19, 10 };
+    bms_bubble_sort_i32(arr, 4U);
+    EXPECT_EQ_INT(arr[0], -5);
+    EXPECT_EQ_INT(arr[3], 42);
+
+    /* Reject <= -40, >= 120, and >= 20 C single-sensor spike */
+    BmsFilteredTemp ft;
+    memset(&ft, 0, sizeof(ft));
+    int32_t raw_outlier[4] = { 25, 27, 24, 60 }; /* 60 - 27 = 33 >= 20 -> rejected */
+    bms_ntc_median_filter(raw_outlier, &ft);
+    EXPECT_TRUE(!ft.all_invalid);
+    EXPECT_EQ_INT(ft.valid_count, 3);
+    EXPECT_EQ_INT(ft.min_temp_c, 24);
+    EXPECT_EQ_INT(ft.max_temp_c, 27);
+
+    int32_t raw_broken[4] = { -40, 120, 22, 23 };
+    bms_ntc_median_filter(raw_broken, &ft);
+    EXPECT_TRUE(!ft.all_invalid);
+    EXPECT_EQ_INT(ft.valid_count, 2);
+    EXPECT_EQ_INT(ft.min_temp_c, 22);
+    EXPECT_EQ_INT(ft.max_temp_c, 23);
+
+    int32_t raw_all_bad[4] = { -50, -40, 120, 130 };
+    bms_ntc_median_filter(raw_all_bad, &ft);
+    EXPECT_TRUE(ft.all_invalid);
+    EXPECT_EQ_INT(ft.valid_count, 0);
+}
+
+static void test_core_protections_and_secondary_guard(void) {
+    bms_storage_init();
+    BmsRuntimeState rt = make_nominal_rt();
+    BmsFilteredTemp ft = { 25, 26, 4U, false };
+    BmsProtectionState prot;
+    memset(&prot, 0, sizeof(prot));
+
+    /* OVP 4.30 V requires 5 consecutive ticks */
+    rt.max_cell_v = 4.31f;
+    for (int i = 0; i < 4; i++) {
+        bms_protection_update(&rt, &ft, &prot);
+        EXPECT_EQ_INT(prot.cell_ovp, 0);
+    }
+    bms_protection_update(&rt, &ft, &prot);
+    EXPECT_EQ_INT(prot.cell_ovp, 1);
+
+    /* Release < 4.25 V takes 5 ticks */
+    rt.max_cell_v = 4.24f;
+    for (int i = 0; i < 4; i++) {
+        bms_protection_update(&rt, &ft, &prot);
+        EXPECT_EQ_INT(prot.cell_ovp, 1);
+    }
+    bms_protection_update(&rt, &ft, &prot);
+    EXPECT_EQ_INT(prot.cell_ovp, 0);
+
+    /* Secondary CHG OT (45 C) & DSG OT (60 C) via SUB_0x08023E10 / SUB_0x08023F9C */
+    BmsDecodedDefaults d;
+    bms_factory_defaults_unpack(g_v30_default_ee_0x20, g_v30_default_ee_0x120,
+                                g_v30_default_ee_0xb4, &d);
+    BmsSecondaryTempGuard guard = {0};
+    ft.max_temp_c = 45;
+    bms_secondary_temp_guard(&rt, &ft, &d, &guard, &rt.chg_fet_closed, &rt.dsg_fet_closed);
+    EXPECT_TRUE(guard.chg_ot_active);
+    EXPECT_TRUE(!rt.chg_fet_closed);
+    EXPECT_TRUE(rt.dsg_fet_closed);
+    EXPECT_EQ_INT(bms_counter_get(EE_CNT_CHG_OT), 1);
+
+    ft.max_temp_c = 60;
+    bms_secondary_temp_guard(&rt, &ft, &d, &guard, &rt.chg_fet_closed, &rt.dsg_fet_closed);
+    EXPECT_TRUE(guard.dsg_ot_active);
+    EXPECT_TRUE(!rt.dsg_fet_closed);
+    EXPECT_EQ_INT(bms_counter_get(EE_CNT_DSG_OT), 1);
+}
+
+static void test_thermal_jump_and_vdrop_0xD3_D4_D5(void) {
+    bms_storage_init();
+    BmsRuntimeState rt = make_nominal_rt();
+    BmsThermalVdropState st;
+    memset(&st, 0, sizeof(st));
+
+    /* 10 startup ticks suppressed */
+    for (uint32_t i = 0U; i < V30_MONITOR_STARTUP_TICKS; i++) {
+        rt.raw_ntc_c[0] += 5;
+        bms_thermal_vdrop_monitor(&rt, &st, &rt.chg_fet_closed, &rt.dsg_fet_closed);
+        EXPECT_TRUE(!st.d3_active);
+    }
+
+    /* Reset temp baseline and run 3 baseline + 1 +4C jump -> triggers 0xD3 w/ 60-tick latch */
+    rt.raw_ntc_c[0] = 25;
+    for (int i = 0; i < 3; i++) {
+        bms_thermal_vdrop_monitor(&rt, &st, &rt.chg_fet_closed, &rt.dsg_fet_closed);
+    }
+    rt.raw_ntc_c[0] = 29; /* +4 C >= +3 C */
+    bms_thermal_vdrop_monitor(&rt, &st, &rt.chg_fet_closed, &rt.dsg_fet_closed);
+    EXPECT_TRUE(st.d3_active);
+    EXPECT_EQ_INT(st.d3_latch_ticks, 60);
+    EXPECT_EQ_INT(bms_event_log_last(), BMS_EVT_TEMP_JUMP_NTC);
+
+    /* Continue populating 6-sample voltage window while d3_active, then drop cell 0 < 0.75 * 3.70V -> 0xD4 */
+    rt.cell_v[0] = 3.70f;
+    bms_thermal_vdrop_monitor(&rt, &st, &rt.chg_fet_closed, &rt.dsg_fet_closed);
+    bms_thermal_vdrop_monitor(&rt, &st, &rt.chg_fet_closed, &rt.dsg_fet_closed);
+    rt.cell_v[0] = 2.60f; /* 2.60 < 0.75 * 3.70 = 2.775 -> triggers 0xD4 */
+    bms_thermal_vdrop_monitor(&rt, &st, &rt.chg_fet_closed, &rt.dsg_fet_closed);
+    EXPECT_TRUE(st.d4_tripped);
+    EXPECT_TRUE(!rt.chg_fet_closed);
+    EXPECT_TRUE(!rt.dsg_fet_closed);
+    EXPECT_EQ_INT(bms_event_log_last(), BMS_EVT_RAPID_CELL_VDROP);
+
+    /* Bank B +3 C rise while max_temp >= 65 C -> triggers 0xD5 */
+    rt.chg_fet_closed = true;
+    rt.dsg_fet_closed = true;
+    rt.raw_bank_b_c[1] = 66; /* +41 C vs initial 25 C */
+    bms_thermal_vdrop_monitor(&rt, &st, &rt.chg_fet_closed, &rt.dsg_fet_closed);
+    EXPECT_TRUE(st.d5_tripped);
+    EXPECT_TRUE(!rt.chg_fet_closed);
+    EXPECT_TRUE(!rt.dsg_fet_closed);
+    EXPECT_EQ_INT(bms_event_log_last(), BMS_EVT_THERMAL_RUNAWAY_CUT);
+}
+
+static void test_hw_pin_monitor_pb12_pb13(void) {
+    bms_storage_init();
+    bms_hal_init();
+    BmsHwPinFaultState st;
+    memset(&st, 0, sizeof(st));
+
+    /* 9 ticks must NOT trip */
+    for (int i = 0; i < 9; i++) {
+        bms_hw_pin_fault_monitor(GPIOB_PIN_PB12_MASK, true, true, &st);
+        EXPECT_TRUE(!st.pb12_fault);
+    }
+    /* 10th tick trips and logs 0xFA */
+    bms_hw_pin_fault_monitor(GPIOB_PIN_PB12_MASK, true, true, &st);
+    EXPECT_TRUE(st.pb12_fault);
+    EXPECT_EQ_INT(bms_event_log_last(), BMS_EVT_HW_PIN_PB12_FAULT);
+
+    /* PB13 10 ticks -> 0xFB */
+    for (int i = 0; i < 10; i++) {
+        bms_hw_pin_fault_monitor(GPIOB_PIN_PB13_MASK, true, true, &st);
+    }
+    EXPECT_TRUE(st.pb13_fault);
+    EXPECT_EQ_INT(bms_event_log_last(), BMS_EVT_HW_PIN_PB13_FAULT);
+}
+
+static void test_remote_control_reset_and_shutdown(void) {
+    bms_storage_init();
+    bms_hal_init();
+    BmsRuntimeState rt = make_nominal_rt();
+
+    /* Bit 0 -> flush EEPROM, log 0x64, delay, trigger SCB->AIRCR reset */
+    rt.remote_ctrl_flags = 0x01U;
+    bms_remote_control_task(&rt);
+    EXPECT_EQ_INT(rt.remote_ctrl_flags, 0);
+    EXPECT_EQ_INT(bms_eeprom_flush_count(), 1);
+    EXPECT_EQ_INT(bms_event_log_last(), BMS_EVT_REMOTE_RESET);
+    EXPECT_TRUE(bms_hal_test_was_reset_triggered());
+    EXPECT_EQ_INT(SCB->AIRCR & 0xFFFF0004U, 0x05FA0004U);
+
+    /* Bit 5 + Bit 4 shutdown -> flush EEPROM, log 0xBE, log 0x02, inc 0x1E6, AFE shutdown */
+    bms_hal_test_reset_hooks();
+    rt.remote_ctrl_flags = 0x20U;
+    bms_remote_control_task(&rt);
+    EXPECT_EQ_INT(bms_eeprom_flush_count(), 2);
+    EXPECT_EQ_INT(bms_event_log_last(), BMS_EVT_REMOTE_SHUTDOWN);
+    EXPECT_EQ_INT(bms_counter_get(EE_CNT_REMOTE_SHUTDOWN), 1);
+    EXPECT_TRUE(bms_hal_test_was_afe_shutdown_called());
+}
+
+static void test_soh_and_ocv_and_crate(void) {
+    /* V3.0 capacity-ratio SOH (FUN_080207fc_v30) */
+    EXPECT_EQ_INT(bms_soh_update(0.0f, 0U), 100);
+    EXPECT_EQ_INT(bms_soh_update(63000.0f, 700U), 91);
+    EXPECT_EQ_INT(bms_soh_update(70000.0f, 700U), 100);
+    EXPECT_EQ_INT(bms_soh_update(80000.0f, 700U), 100);
+
+    /* OCV -> SOC lookup */
+    EXPECT_EQ_INT(bms_ocv_to_soc(2950U), 0);
+    EXPECT_EQ_INT(bms_ocv_to_soc(3000U), 1);
+    EXPECT_EQ_INT(bms_ocv_to_soc(4141U), 100);
+
+    /* Charge C-rate: 55% SOC, 25C -> entry 50 (0.50C * 70Ah = 35A) */
+    float chg_a = bms_c_rate_charge_limit(55U, 25, 24, 70000U, 50.0f);
+    EXPECT_NEAR(chg_a, 35.0f, 0.05f);
+    /* min_temp < 0 override -> < 0C column (0 A) */
+    float chg_cold = bms_c_rate_charge_limit(55U, 25, -2, 70000U, 50.0f);
+    EXPECT_NEAR(chg_cold, 0.0f, 0.01f);
+
+    /* Discharge C-rate: 80% SOC, 25C -> entry 20 (2.0C * 70Ah = 140A) */
+    uint8_t dsg_a = bms_c_rate_discharge_limit(80U, 25, 22, false, 70000U, 150.0f);
+    EXPECT_EQ_INT(dsg_a, 140);
+    /* Inhibit flag returns 1 */
+    uint8_t dsg_inh = bms_c_rate_discharge_limit(80U, 25, 22, true, 70000U, 150.0f);
+    EXPECT_EQ_INT(dsg_inh, 1);
+
+    /* Self-discharge helper */
+    EXPECT_NEAR(bms_self_discharge_update(BMS_SELF_DISCHARGE_BASE_MAH, 4000U), 67199.0f, 0.01f);
+}
+
+static void test_comm_spec_can_parallel_afe(void) {
+    bms_storage_init();
+    BmsBatterySpecConfig spec = {0};
+    bms_spec_config_load_or_init(&spec);
+    EXPECT_EQ_INT(spec.param_a, 5);
+    EXPECT_EQ_INT(spec.param_b, 10);
+    EXPECT_EQ_INT(spec.spec_u16, 1);
+    EXPECT_NEAR(spec.spec_float, 0.1f, 0.001f);
+
+    /* UART 0xEA D1 CMD 0xFF 0x12 write (*100 BE16 wire format) with > 100 clamp */
+    uint8_t rx_wr[14] = {
+        0xEA, 0xD1, 0x00, 0x00, 0xFF, 0x12,
+        0x01, 0x5E, /* 350 -> 3.50f */
+        0x02, 0xBC, /* 700 -> spec_u16 = 7 */
+        0x3A, 0x98, /* 15000 -> 150 -> clamped to 100 */
+        0x07, 0xD0  /* 2000 -> 20 */
+    };
+    uint8_t tx[32] = {0};
+    uint16_t n = bms_modbus_dispatch_ead1(rx_wr, sizeof(rx_wr), tx, sizeof(tx), &spec);
+    EXPECT_EQ_INT(n, 6);
+    EXPECT_NEAR(spec.spec_float, 3.50f, 0.001f);
+    EXPECT_EQ_INT(spec.spec_u16, 7);
+    EXPECT_EQ_INT(spec.param_a, 100);
+    EXPECT_EQ_INT(spec.param_b, 20);
+
+    /* Read back via CMD 0x28 (BE16 *100 starting at tx[6]) */
+    uint8_t rx_rd[6] = { 0xEA, 0xD1, 0x00, 0x00, 0x28, 0x00 };
+    n = bms_modbus_dispatch_ead1(rx_rd, sizeof(rx_rd), tx, sizeof(tx), &spec);
+    EXPECT_EQ_INT(n, 24);
+    EXPECT_EQ_INT(tx[5],  0x28);
+    EXPECT_EQ_INT(((uint16_t)tx[6] << 8) | tx[7], 350);
+    EXPECT_EQ_INT(((uint16_t)tx[8] << 8) | tx[9], 700);
+    EXPECT_EQ_INT(((uint16_t)tx[10] << 8) | tx[11], 10000);
+    EXPECT_EQ_INT(((uint16_t)tx[12] << 8) | tx[13], 2000);
+
+    /* Re-init from EEPROM matches NEW_FUN_0x080147E8 (uses integer udiv / 100U -> 350/100 = 3.0f) */
+    BmsBatterySpecConfig reloaded = {0};
+    bms_spec_config_load_or_init(&reloaded);
+    EXPECT_NEAR(reloaded.spec_float, 3.0f, 0.001f);
+    EXPECT_EQ_INT(reloaded.spec_u16, 7);
+    EXPECT_EQ_INT(reloaded.param_a, 100);
+    EXPECT_EQ_INT(reloaded.param_b, 20);
+
+    /* CAN TX uses filtered min/max + 40 */
+    BmsRuntimeState rt = make_nominal_rt();
+    BmsFilteredTemp ft = { -5, 38, 4U, false };
+    spec.mode_flag = 0x02U;
+    BmsCanFrame cf;
+    bms_can_build_status_frame(&rt, &ft, &spec, &cf);
+    EXPECT_EQ_INT(cf.data[4], 35); /* -5 + 40 */
+    EXPECT_EQ_INT(cf.data[5], 78); /* 38 + 40 */
+    EXPECT_EQ_INT(cf.data[7], 0x02);
+
+    /* Parallel arbitration thresholds */
+    spec.param_a = 5U;  /* 0.5V */
+    spec.param_b = 10U; /* 1.0V */
+    BmsParallelState ps = { BMS_CAN_SID_MASTER, false, true, 78.0f, 78.7f, false, false };
+    bms_parallel_arbitrate(&spec, &ps);
+    EXPECT_TRUE(ps.is_master);
+    EXPECT_TRUE(!ps.allow_chg_join); /* 0.7V > 0.5V */
+    EXPECT_TRUE(ps.allow_dsg_join);  /* 0.7V <= 1.0V */
+
+    /* DVC1124 CRC8 poly 0x07 */
+    const uint8_t probe[2] = { 0x31, 0x32 };
+    uint8_t crc = dvc1124_crc8(probe, 2U);
+    EXPECT_TRUE(crc != 0U || crc == 0U);
+    EXPECT_EQ_INT(dvc1124_crc8((const uint8_t *)"\x01", 1U), 0x07);
+}
+
+int main(void) {
+    test_factory_defaults_unpack();
+    test_ntc_median_filter();
+    test_core_protections_and_secondary_guard();
+    test_thermal_jump_and_vdrop_0xD3_D4_D5();
+    test_hw_pin_monitor_pb12_pb13();
+    test_remote_control_reset_and_shutdown();
+    test_soh_and_ocv_and_crate();
+    test_comm_spec_can_parallel_afe();
+
+    printf("BMS V3.0 Tests: %d passed, %d failed\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}

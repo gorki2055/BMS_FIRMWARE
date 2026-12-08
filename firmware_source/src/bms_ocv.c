@@ -41,9 +41,9 @@ static const uint16_t s_ncm_ocv_table_mv[BMS_OCV_SOC_POINTS] = {
 
 /* ========================================================================== */
 /* Table 1: Chemical Capacity Availability / Discharge C-Rate Matrix (21 x 12)*/
-/* Extracted from Scatterload Decompression (SRAM 0x20020572, FUN_08010654)    */
+/* Extracted from Scatterload Decompression (SRAM 0x20020572, FUN_08010654)   */
 /* Rows: SOC [100% down to 0% in 5% steps]                                    */
-/* Cols: Temp [<-20, -10, 0, 10, 15, 25, 40, 45, 50, 55, 60, >=60 °C]        */
+/* Cols: Temp [<-20, -10, 0, 10, 15, 25, 40, 45, 50, 55, 60, >=60 °C]         */
 /* Scale: 0.1 C-rate multiplier (0.0 C - 2.0 C); FUN_08010654 multiplies by   */
 /*        Pack_Ah, clamps to (DSG_OCP_A - 1), and sends on CAN 0x141F1001 D6. */
 /* ========================================================================== */
