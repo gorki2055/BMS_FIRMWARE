@@ -841,8 +841,131 @@ int main(void) {
     assert(ctx.telemetry.est_chg_time_min == 0U);
     printf("PASS (Standby=0xFFFF->CAN 0, 35Ah@35A=60min, 21Ah@14A=90min, Full=0min)\n");
 
+    /* Test 32: Dual-Pack Charging Priority (FUN_08011a60) & Slave 0x101 Handover (FUN_08011474) */
+    printf("[Test 32] Dual-Pack Charging Priority (FUN_08011a60) & 0x101 Handover... ");
+    bms_core_init(&ctx);
+    bms_parallel_init(&ctx);
+    ctx.role = BMS_ROLE_MASTER;
+    ctx.can_sid = BMS_CAN_MASTER_SID;
+    ctx.switches.cin_active = true;
+
+    /* Complete 3-frame Slave handshake: 0x102(0xC7), 0x102(0xC8), 0x103 -> rx_handshake_mask == 7 */
+    uint8_t s102_c7[8] = { 0xC7, 0x04, 0x00, 30, 65, 65, 0, 0 }; /* chg_allowed=1, SOC=30%, T=25C */
+    uint8_t s102_c8[8] = { 0xC8, 0x04, 0x00, 30, 65, 65, 0, 0 };
+    uint8_t s103_vi[8] = { 0xA0, 0x29, 0x01, 0x00, 0, 0, 0, 0 }; /* 76192 mV */
+    assert(bms_parallel_process_can_rx(&ctx, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_c7, 8));
+    assert(bms_parallel_process_can_rx(&ctx, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_c8, 8));
+    assert(bms_parallel_process_can_rx(&ctx, BMS_PARALLEL_CAN_ID_SLAVE_VI,   s103_vi, 8));
+    assert(bms_parallel_get_manager()->parallel_count == 2U);
+    assert(bms_parallel_get_manager()->rx_handshake_mask == 7U);
+
+    /* 32a. Normal case: Master always gets priority first (even if Slave SOC is lower) */
+    ctx.telemetry.soc_pct = 60;
+    bms_parallel_process_tick(&ctx); /* Case 0 -> selects Master (1) */
+    assert(bms_parallel_get_manager()->chg_active_pack == 1U);
+    bms_parallel_process_tick(&ctx); /* Handover sub 0 -> Slave MOS OFF verified -> sub 1 */
+    assert(bms_parallel_get_manager()->chg_handover_sub == 1U);
+    bms_parallel_process_tick(&ctx); /* Sub 1 -> Master DSG+CHG ON, Slave cmd=0 (0x84) */
+    assert(ctx.switches.chg_mos_on == true && ctx.switches.dsg_mos_on == true);
+    assert(bms_parallel_get_manager()->slave_cmd == 0U && bms_parallel_get_manager()->slave_sub_code == 0x84U);
+
+    /* 32b. Master finishes charging (OVP) -> switches to Slave (2) */
+    ctx.faults.bits.cell_ovp = 1U;
+    bms_parallel_process_tick(&ctx);
+    assert(bms_parallel_get_manager()->chg_active_pack == 2U && bms_parallel_get_manager()->chg_handover_sub == 0U);
+    bms_parallel_process_tick(&ctx); /* Master CHG OFF, commands Slave cmd=6 (0x86) */
+    assert(ctx.switches.chg_mos_on == false);
+    assert(bms_parallel_get_manager()->slave_cmd == 6U && bms_parallel_get_manager()->slave_sub_code == 0x86U);
+    /* Slave confirms DSG ON (bit1=1) -> Master opens DSG MOS and enters sub 1 */
+    uint8_t s102_dsg_on[8] = { 0xC8, 0x06, 0x00, 30, 65, 65, 0, 0 }; /* dsg_mos=1, chg_allowed=1 */
+    bms_parallel_process_can_rx(&ctx, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_dsg_on, 8);
+    bms_parallel_process_tick(&ctx);
+    assert(ctx.switches.dsg_mos_on == false && bms_parallel_get_manager()->chg_handover_sub == 1U);
+    bms_parallel_process_tick(&ctx); /* Sub 1 -> Master commands Slave cmd=3 (DSG+CHG ON, 0x87) */
+    assert(bms_parallel_get_manager()->slave_cmd == 3U && bms_parallel_get_manager()->slave_sub_code == 0x87U);
+
+    /* 32c. Both packs in UVP -> Slave pre-charges first until Slave SOC >= 10%, then Master */
+    bms_core_init(&ctx);
+    bms_parallel_init(&ctx);
+    ctx.role = BMS_ROLE_MASTER;
+    ctx.can_sid = BMS_CAN_MASTER_SID;
+    ctx.switches.cin_active = true;
+    ctx.faults.bits.cell_uvp = 1U;
+    uint8_t s102_uvp[8] = { 0xC7, 0x04, 0x40, 5, 65, 65, 0, 0 }; /* peer_in_uvp=1 (bit6), SOC=5% */
+    bms_parallel_process_can_rx(&ctx, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_uvp, 8);
+    s102_uvp[0] = 0xC8;
+    bms_parallel_process_can_rx(&ctx, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_uvp, 8);
+    bms_parallel_process_can_rx(&ctx, BMS_PARALLEL_CAN_ID_SLAVE_VI,   s103_vi, 8);
+    bms_parallel_process_tick(&ctx); /* Both in UVP -> selects Slave (2) + uvp_rescue_flag=true */
+    assert(bms_parallel_get_manager()->chg_active_pack == 2U && bms_parallel_get_manager()->uvp_rescue_flag == true);
+    /* Slave reaches 10% SOC -> switches back to Master (1) and clears uvp_rescue_flag */
+    uint8_t s102_10pct[8] = { 0xC8, 0x07, 0x00, 10, 65, 65, 0, 0 }; /* SOC=10%, chg+dsg ON, chg_allowed=1 */
+    bms_parallel_process_can_rx(&ctx, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_10pct, 8);
+    bms_parallel_process_tick(&ctx);
+    assert(bms_parallel_get_manager()->chg_active_pack == 1U && bms_parallel_get_manager()->uvp_rescue_flag == false);
+    printf("PASS (Master-first -> OVP handover to Slave -> Both-UVP Slave 10%% rescue)\n");
+
+    /* Test 33: Dual-Pack J1939 Charger Delegation (0x1806E5F4, FUN_0801a848) */
+    printf("[Test 33] Dual-Pack J1939 Charger Delegation (0x1806E5F4)... ");
+    bms_core_init(&ctx);
+    bms_parallel_init(&ctx);
+    ctx.role = BMS_ROLE_MASTER;
+    ctx.can_sid = BMS_CAN_MASTER_SID;
+    ctx.telemetry.total_capacity_mah = 70000;
+    ctx.telemetry.soc_pct = 50;
+    ctx.telemetry.min_temp_c = 25;
+    ctx.telemetry.max_temp_c = 25;
+    /* Establish dual-pack (parallel_count == 2) with Slave at 40% SOC, 5°C (14.0A) */
+    uint8_t s102_cold[8] = { 0xC7, 0x04, 0x00, 40, 45, 45, 0, 0 }; /* chg_mos=0, chg_allowed=1, SOC=40%, T=5C */
+    bms_parallel_process_can_rx(&ctx, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_cold, 8);
+    assert(bms_parallel_get_manager()->parallel_count == 2U);
+
+    /* 33a. Slave suppresses 0x1806E5F4 TX when parallel_count == 2 */
+    bms_can_clear_tx_history();
+    ctx.can_sid = BMS_CAN_SLAVE_SID;
+    bms_can_send_charger_demand(&ctx);
+    assert(bms_can_get_last_tx() == NULL);
+    ctx.can_sid = BMS_CAN_MASTER_SID;
+
+    /* 33b. Zero-current handover: both CHG MOSFETs OFF -> 0.0A, stop=0 */
+    ctx.switches.chg_mos_on = false;
+    bms_can_send_charger_demand(&ctx);
+    const CanMessage_t *d_tx = bms_can_get_last_tx();
+    assert(d_tx != NULL && d_tx->id == BMS_CAN_ID_J1939_CHARGER);
+    assert((uint16_t)((d_tx->data[2] << 8) | d_tx->data[3]) == 0U && d_tx->data[4] == 0U);
+
+    /* 33c. Only Master CHG MOS ON -> uses Master lookup (50%@25C = 35.0A -> 350) */
+    ctx.switches.chg_mos_on = true;
+    bms_can_send_charger_demand(&ctx);
+    d_tx = bms_can_get_last_tx();
+    assert((uint16_t)((d_tx->data[2] << 8) | d_tx->data[3]) == 350U && d_tx->data[4] == 0U);
+
+    /* 33d. Only Slave CHG MOS ON -> uses Slave lookup (40%@5C = 14.0A -> 140) */
+    ctx.switches.chg_mos_on = false;
+    uint8_t s102_slv_chg[8] = { 0xC8, 0x07, 0x00, 40, 45, 45, 0, 0 }; /* peer_chg_mos_on=1 */
+    bms_parallel_process_can_rx(&ctx, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_slv_chg, 8);
+    bms_can_send_charger_demand(&ctx);
+    d_tx = bms_can_get_last_tx();
+    assert((uint16_t)((d_tx->data[2] << 8) | d_tx->data[3]) == 140U && d_tx->data[4] == 0U);
+
+    /* 33e. Both CHG MOSFETs ON -> sum of Master + Slave (35.0A + 14.0A = 49.0A -> 490) */
+    ctx.switches.chg_mos_on = true;
+    bms_can_send_charger_demand(&ctx);
+    d_tx = bms_can_get_last_tx();
+    assert((uint16_t)((d_tx->data[2] << 8) | d_tx->data[3]) == 490U && d_tx->data[4] == 0U);
+
+    /* 33f. Both packs full/faulted -> Charge Stop (byte 4 = 1, 0.0A) */
+    ctx.switches.chg_mos_on = false;
+    ctx.faults.bits.cell_ovp = 1U;
+    uint8_t s102_full[8] = { 0xC8, 0x00, 0x80, 100, 65, 65, 0, 0 }; /* chg_mos=0, chg_allowed=0 */
+    bms_parallel_process_can_rx(&ctx, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_full, 8);
+    bms_can_send_charger_demand(&ctx);
+    d_tx = bms_can_get_last_tx();
+    assert((uint16_t)((d_tx->data[2] << 8) | d_tx->data[3]) == 0U && d_tx->data[4] == 1U);
+    printf("PASS (Slave silent, Handover=0A, Master=35A, Slave=14A, Sum=49A, BothFull=STOP)\n");
+
     printf("\n========================================================\n");
-    printf("[✔] All 31 BMS Firmware Unit Tests PASSED Successfully!\n");
+    printf("[✔] All 33 BMS Firmware Unit Tests PASSED Successfully!\n");
     printf("========================================================\n");
 
     return 0;

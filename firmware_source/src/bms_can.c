@@ -8,6 +8,8 @@
 #include "bms_can.h"
 #include "bms_hal.h"
 #include "bms_storage.h"
+#include "bms_parallel.h"
+#include "bms_ocv.h"
 #include <string.h>
 
 static uint8_t s_own_sid = BMS_CAN_MASTER_SID;
@@ -448,16 +450,45 @@ void bms_can_send_general_response(uint8_t did, uint8_t ack_cmd, uint8_t ack_idx
     bms_can_transmit(&msg);
 }
 
+static float calc_j1939_pack_chg_a(uint8_t soc_pct, int16_t max_temp_c, int16_t min_temp_c, uint32_t cap_mah) {
+    /* FUN_080103c8 lines 10351-10353: use min_temp if < 0°C, otherwise max_temp */
+    int16_t eff_temp = (min_temp_c < 0) ? min_temp_c : max_temp_c;
+    float c_rate = bms_ocv_get_thermal_derate(soc_pct, eff_temp);
+    float curr_a = c_rate * ((float)cap_mah / 1000.0f);
+    if (curr_a > (float)BMS_MAX_CHARGE_CURRENT_A) {
+        curr_a = (float)BMS_MAX_CHARGE_CURRENT_A;
+    }
+    if (curr_a < 0.0f) {
+        curr_a = 0.0f;
+    }
+    return curr_a;
+}
+
 /**
  * @brief Send J1939 External Charger Control Frame (CAN ID 0x1806E5F4, DLC = 8)
  * @note Reconstructed from FUN_0801a848 (Flash 0x0801A848):
- *       Byte 0..1: Target Charge Voltage (0.1 V/LSB, Big-Endian)
- *       Byte 2..3: Max Allowable Charge Current (0.1 A/LSB, Big-Endian)
- *       Byte 4   : Charge Control Flag (0x00 = Allow/Start Charging, 0x01 = Stop/Inhibit)
- *       Byte 5..7: Reserved (0x00)
+ *       - Dual-pack mode (parallel_count == 2):
+ *           * Slave (0x1D) suppresses TX (lines 20349-20356); only Master (0x14) talks to charger.
+ *           * Both CHG MOS ON  -> demand = Master + Slave lookup (lines 20374-20378).
+ *           * Only Master ON   -> demand = Master lookup (lines 20367, 20390-20396).
+ *           * Only Slave ON    -> demand = Slave lookup (lines 20368-20372).
+ *           * Both CHG MOS OFF -> 0.0A demand (zero-current handover, line 20363).
+ *           * Both full/fault  -> Charge Stop (Byte 4 = 1, lines 20358-20362, 20386).
+ *       - Byte 0..1: Target Charge Voltage (0.1 V/LSB, Big-Endian)
+ *       - Byte 2..3: Max Allowable Charge Current (0.1 A/LSB, Big-Endian)
+ *       - Byte 4   : Charge Control Flag (0x00 = Allow/Start Charging, 0x01 = Stop/Inhibit)
+ *       - Byte 5..7: Reserved (0x00)
  */
 void bms_can_send_charger_demand(const BmsContext_t *ctx) {
     if (!ctx) return;
+
+    const BmsParallelManager_t *pm = bms_parallel_get_manager();
+    bool is_dual = (pm && pm->parallel_count == 2U);
+
+    /* FUN_0801a848 lines 20349-20356: Slave stays silent on 0x1806E5F4 when 2 packs are connected */
+    if (ctx->can_sid == BMS_CAN_SLAVE_SID && is_dual) {
+        return;
+    }
 
     CanMessage_t msg;
     memset(&msg, 0, sizeof(msg));
@@ -467,14 +498,51 @@ void bms_can_send_charger_demand(const BmsContext_t *ctx) {
     uint16_t cell_ovp = (ctx->limits.cell_ovp_mv > 0U) ? ctx->limits.cell_ovp_mv : BMS_CELL_OVP_MV;
     uint16_t target_v_0_1v = (uint16_t)(((uint32_t)cell_ovp * (uint32_t)BMS_SERIES_CELLS) / 100U);
 
-    bool chg_inhibit = (ctx->faults.bits.cell_ovp || ctx->faults.bits.pack_ovp ||
-                        ctx->faults.bits.chg_ocp  || ctx->faults.bits.chg_otp  ||
-                        ctx->faults.bits.chg_utp  || ctx->faults.bits.mos_otp  ||
-                        ctx->limits.chg_ocp_ma <= 0);
+    bool master_fault_stop = (ctx->faults.bits.cell_ovp || ctx->faults.bits.pack_ovp ||
+                              ctx->faults.bits.chg_ocp  || ctx->faults.bits.chg_otp  ||
+                              ctx->faults.bits.chg_utp  || ctx->faults.bits.mos_otp  ||
+                              ctx->chg_full_lock);
 
+    bool chg_inhibit = false;
     uint16_t max_chg_0_1a = 0U;
-    if (!chg_inhibit) {
-        max_chg_0_1a = (uint16_t)((uint32_t)ctx->limits.chg_ocp_ma / 100U);
+
+    if (is_dual) {
+        bool master_mos = ctx->switches.chg_mos_on;
+        bool slave_mos  = pm->peer_chg_mos_on;
+        uint32_t cap_mah = (ctx->telemetry.total_capacity_mah > 0U)
+                         ? ctx->telemetry.total_capacity_mah
+                         : BMS_NOMINAL_CAPACITY_MAH;
+
+        if (master_fault_stop && !slave_mos && !pm->peer_chg_allowed) {
+            /* Both packs unable to charge -> command charger STOP */
+            chg_inhibit  = true;
+            max_chg_0_1a = 0U;
+        } else if (!master_mos && !slave_mos) {
+            /* Zero-current handover while both CHG MOSFETs are open */
+            chg_inhibit  = false;
+            max_chg_0_1a = 0U;
+        } else {
+            float curr_a = 0.0f;
+            if (master_mos && slave_mos) {
+                curr_a = calc_j1939_pack_chg_a(ctx->telemetry.soc_pct, ctx->telemetry.max_temp_c,
+                                               ctx->telemetry.min_temp_c, cap_mah)
+                       + calc_j1939_pack_chg_a(pm->peer_soc_pct, pm->peer_max_temp_c,
+                                               pm->peer_min_temp_c, cap_mah);
+            } else if (master_mos) {
+                curr_a = calc_j1939_pack_chg_a(ctx->telemetry.soc_pct, ctx->telemetry.max_temp_c,
+                                               ctx->telemetry.min_temp_c, cap_mah);
+            } else {
+                curr_a = calc_j1939_pack_chg_a(pm->peer_soc_pct, pm->peer_max_temp_c,
+                                               pm->peer_min_temp_c, cap_mah);
+            }
+            chg_inhibit  = false;
+            max_chg_0_1a = (uint16_t)((curr_a * 10.0f) + 0.5f);
+        }
+    } else {
+        chg_inhibit = (master_fault_stop || ctx->limits.chg_ocp_ma <= 0);
+        if (!chg_inhibit) {
+            max_chg_0_1a = (uint16_t)((uint32_t)ctx->limits.chg_ocp_ma / 100U);
+        }
     }
 
     /* Big-Endian packing per J1939 0x1806E5F4 & FUN_0801a848 lines 20403-20407 */

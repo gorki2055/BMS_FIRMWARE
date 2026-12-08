@@ -138,6 +138,9 @@ typedef struct {
     bool              overload_throttled;   /* True when 20-tick discharge overload throttle active (FUN_0801b55c) */
     uint8_t           throttled_dsg_a;      /* Dynamically throttled CAN D6 discharge current limit in A (FUN_0801b55c) */
     uint8_t           overload_ticks;       /* Consecutive overload/recovery ticks (FUN_0801b55c) */
+    bool              can_charger_present;  /* SRAM 0x20020718: CAN charger connected (FUN_0800bfd8) */
+    bool              chg_full_lock;        /* SRAM 0x200208B0: Full-charge / charge-stop lock (FUN_08011a60 / FUN_0801a848) */
+    bool              chg_inhibit;          /* SRAM 0x2002071A: Charge prohibit flag (FUN_0800c520 / FUN_08011a60) */
     char              serial_number[32];
 } BmsContext_t;
 

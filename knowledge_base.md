@@ -410,6 +410,52 @@ $$\text{CAN\_ID}_{29} = (\text{SID}_{4:0} \ll 24) \;\mid\; (\text{DID}_{4:0} \ll
 | **Binary-Only: Custom Calib** | *(Undocumented)* | `CMD=0x44, IDX=0x01..0x03, 0xF1..0xF3` | 8 | Reads/writes internal calibration & protection parameter blocks |
 | **Internal Parallel Bus** | *(Undocumented)* | Std 11-bit `0x101..0x106`, `0x201..0x203`, Ext `0x141DF001` | 8 | Inter-pack dual-battery arbitration (`FUN_0801ca08`, `FUN_0801f044`) |
 
+### 7.3 Dual-Battery Charging Priority, Isolation Handshake & J1939 Delegation (`FUN_08011a60`, `FUN_08011474`, `FUN_0801a848`)
+
+When two batteries are connected in parallel (`parallel_count == 2` at SRAM `0x20020673`), they do **not** charge simultaneously by default. The **Master pack (`SID = 0x14`)** runs a strict sequential charging priority state machine ([`FUN_08011a60`](file:///d:/kushal/projects/bms%20firmware%20reverse%20engineering/decompiled/bms_firmware_decompiled.c#L11974-L12140), ported in [`bms_parallel_process_charge_tick()`](file:///d:/kushal/projects/bms%20firmware%20reverse%20engineering/firmware_source/src/bms_parallel.c#L100-L237)) while the **Slave pack (`SID = 0x1D`)** obeys Master's `0x101` MOSFET commands (`FUN_08011474`).
+
+#### 1. Entry Guards & Role Assignment
+- Serial number arbitration (`FUN_0800c108`) assigns **Master (`0x14`, Battery 1)** to the larger capacity pack (bytes `[6..8]`), or smaller serial/date string if capacities match.
+- Charging priority activates only on the Master (`0x14`) once all 3 Slave handshake frames (`0x102(0xC7)`, `0x102(0xC8)`, `0x103` $\rightarrow$ `rx_handshake_mask == 7` at `0x200206B5`) are received, `parallel_count == 2`, and either Hardware Charger Detect (`CIN`, `0x20020670`) or CAN Charger Present (`0x20020718`) is active.
+
+#### 2. Initial Charging Priority Rules (`chg_active_pack == 0`, `FUN_08011a60` lines 12107–12139)
+Priority does **not** compare SOC percentages to pick the lower-SOC battery. It is strictly **Master-first**, with two safety exceptions:
+
+| Priority Case | Raw Binary Condition | Active Pack (`0x20020678`) | Behavior & Special Action |
+| :--- | :--- | :--- | :--- |
+| **1. Master Unavailable / Full** | Master has OVP, Charge OCP, Temp/MOS fault, `chg_full_lock` (`0x200208B0`), or `chg_inhibit` (`0x2002071A`) | **Slave (`2`) first** | Master cannot accept charge, so charging immediately skips to Slave. |
+| **2. Normal (or Single-Pack UVP)** | Master healthy to charge **AND** (`!peer_in_uvp` **OR** `!master_in_uvp`) | **Master (`1`) first** | **Default priority: Master charges to full first.** If Master alone is in UVP, Master clears its own UVP latch (`pbVar6[0x1b] &= ~3`) and sets `uvp_rescue_flag = 1` (`0x2002066E+0x2F`). |
+| **3. Both Packs in UVP** | Master healthy to charge **AND** `peer_in_uvp == 1` **AND** `master_in_uvp == 1` | **Slave (`2`) first (temporary)** | Sets `uvp_rescue_flag = 1`. Master commands Slave (`cmd = 6`) to clear Slave's UVP latches and pre-charge Slave **only until Slave reaches `>= 10%` SOC** (`0x200206B2 >= 10`), then switches back to Master (`1`) to charge Master to 100% first. |
+
+#### 3. Break-Before-Make Isolation Handshake (`chg_handover_sub`, `0x2002066E+0x2E`)
+Because both packs share the same `B+ / B-` bus at potentially different voltages (e.g., 87 V vs. 72 V), connecting both packs simultaneously would cause massive destructive cross-pack inrush current. The firmware enforces two safety invariants:
+1. **Zero-Current Rule:** Both CHG MOSFETs are opened first so `FUN_0801a848` commands **`0.0 A`** on J1939 `0x1806E5F4`.
+2. **Closed-Loop Confirmation Rule:** Master never advances a handover step until Slave's CAN `0x102` telemetry explicitly confirms the physical state of `peer_chg_mos_on` (byte 1 bit 0) and `peer_dsg_mos_on` (byte 1 bit 1).
+
+**Handshake A — Switching TO Master Charging (`chg_active_pack == 1`, sub-codes `0x82`–`0x84`):**
+
+| Sub-Code | Master Action | CAN `0x101` to Slave | Wait Condition (via `0x102`) | All MOSFET States (Once Step Completes) | Electrical State |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`0x82`** (`sub=0`) | Master CHG MOS **OFF** | `cmd = 4` (Slave CHG OFF) | `peer_chg_mos_on == 0` | Master DSG: *unchanged*<br>Master CHG: **OFF**<br>Slave DSG: *unchanged*<br>Slave CHG: **OFF** | Both CHG FETs OFF; charger at `0.0 A`. |
+| **`0x83`** (`sub=0`) | Master DSG MOS **ON** | `cmd = 0` (Slave DSG+CHG OFF) | `peer_chg_mos_on == 0 && peer_dsg_mos_on == 0` | Master DSG: **ON**<br>Master CHG: **OFF**<br>Slave DSG: **OFF**<br>Slave CHG: **OFF** | Slave 100% isolated; advances to `sub = 1`. |
+| **`0x84`** (`sub=1`) | Master DSG + CHG **ON** | `cmd = 0` (Keep Slave isolated) | *(Steady-state)* | Master DSG: **ON**<br>Master CHG: **ON**<br>Slave DSG: **OFF**<br>Slave CHG: **OFF** | Only Master charges. Switches to Slave (`2`) when Master blocks/fills and `peer_chg_allowed == 1`. |
+
+**Handshake B — Switching TO Slave Charging (`chg_active_pack == 2`, sub-codes `0x85`–`0x87`):**
+
+| Sub-Code | Master Action | CAN `0x101` to Slave | Wait Condition (via `0x102`) | All MOSFET States (Once Step Completes) | Electrical State |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`0x85`** (`sub=0`) | Master CHG MOS **OFF** | `cmd = 4` (Slave CHG OFF) | `master_chg_mos == 0 && peer_chg_mos_on == 0` | Master DSG: *unchanged (ON if from Master)*<br>Master CHG: **OFF**<br>Slave DSG: *unchanged (OFF)*<br>Slave CHG: **OFF** | Both CHG FETs OFF; charger at `0.0 A`. |
+| **`0x86`** (`sub=0`) | Master CHG stays **OFF** | `cmd = 6` (Slave clear UVP + DSG ON) | `peer_dsg_mos_on == 1` | Master DSG: **ON** *(if from Master)*<br>Master CHG: **OFF**<br>Slave DSG: **ON**<br>Slave CHG: **OFF** | Both CHG FETs remain OFF (opposing body diodes block cross-pack backfeed). |
+| **Transition `0` $\rightarrow$ `1`** | Master DSG MOS **OFF** | — | Immediate once `peer_dsg_mos_on == 1` | Master DSG: **OFF**<br>Master CHG: **OFF**<br>Slave DSG: **ON**<br>Slave CHG: **OFF** | Master is now 100% electrically isolated (both Master FETs OFF). |
+| **`0x87`** (`sub=1`) | Master completely **OFF** | `cmd = 3` (Slave DSG + CHG ON) | *(Steady-state)* | Master DSG: **OFF**<br>Master CHG: **OFF**<br>Slave DSG: **ON**<br>Slave CHG: **ON** | Only Slave charges. Switches back to Master (`1`) when `!peer_chg_allowed && !master_blocked`, or when `uvp_rescue_flag && peer_soc_pct >= 10%`. |
+
+#### 4. Dual-Pack J1939 Charger Delegation (`0x1806E5F4`, `FUN_0801a848`)
+Implemented in [`bms_can_send_charger_demand()`](file:///d:/kushal/projects/bms%20firmware%20reverse%20engineering/firmware_source/src/bms_can.c#L473-L553):
+- **Slave Suppression:** When `parallel_count == 2`, the Slave (`0x1D`) suppresses all `0x1806E5F4` transmissions; only the Master (`0x14`) controls the charger.
+- **Zero-Current Handover:** When both CHG MOSFETs are OFF, Master transmits `0.0 A` (`Byte 4 = 0`).
+- **Active Pack Routing:** Computes charge current via `FUN_080103c8` (`min_temp < 0 ? min_temp : max_temp`) from **Master only** (`master_mos`), **Slave only** (`slave_mos`, using `0x102` SOC/temps), or **Master + Slave sum** (`master_mos && slave_mos`).
+- **Both Full / Faulted:** When Master is blocked and `!slave_mos && !peer_chg_allowed`, Master transmits **`0.0 A`** with **`Byte 4 = 1` (Charge Stop)**.
+
 ---
 
 ## 8. Clean C Reconstruction Guidelines & Verification
@@ -643,9 +689,14 @@ Running BMS Firmware Core Unit Tests (Native Host)
 [Test 26] UART 0x7A IAP Trigger & BLE AT+NAME Command Formatter... PASS (UART 0x7A -> 0x28A Flag + Event 0x64, BLE='AT+NAME SPB24-70AH')
 [Test 27] Dual Storage Medium (Flash vs EEPROM) & 3-Slot Fault Ring... PASS (Flash Config OVP=4195mV, 3-Slot Ring Latest=0x20)
 [Test 28] CAN CMD 0x44 Custom Calibration & Parallel Bus 0x141DF001... PASS (CMD 0x44 OVP=4200mV/DSG=110A, Parallel 0x141DF001 -> Slave 0x1D)
+[Test 29] Dynamic Current Derating (bms_core_update_dynamic_limits)... PASS (100%@25C=70A, 10%@25C=35A, 40%@5C=28A, 50%@-25C=0A on CAN D6)
+[Test 30] J1939 Charger Demand (0x1806E5F4) & 20-Tick Overload Throttle... PASS (0x1806E5F4: 87.8V/35.0A BE, Overload -42A -> 21A throttle -> 35A recovery)
+[Test 31] Binary Charging Time Estimation & CAN 0x40/0x02 Output... PASS (Standby=0xFFFF->CAN 0, 35Ah@35A=60min, 21Ah@14A=90min, Full=0min)
+[Test 32] Dual-Pack Charging Priority (FUN_08011a60) & 0x101 Handover... PASS (Master-first -> OVP handover to Slave -> Both-UVP Slave 10% rescue)
+[Test 33] Dual-Pack J1939 Charger Delegation (0x1806E5F4)... PASS (Slave silent, Handover=0A, Master=35A, Slave=14A, Sum=49A, BothFull=STOP)
 
 ========================================================
-[✔] All 28 BMS Firmware Unit Tests PASSED Successfully!
+[✔] All 33 BMS Firmware Unit Tests PASSED Successfully!
 ========================================================
 ```
 
