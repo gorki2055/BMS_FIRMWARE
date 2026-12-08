@@ -179,7 +179,13 @@ typedef struct {
     bool     dsg_fet_closed;
     bool     chg_fet_inhibit_latched;
     bool     hw_fault_monitor_en;
-    bool     chg_mode_active;
+    bool     chg_mode_active;       /* 0x20020662: CIN hardware charger detect */
+    bool     can_charger_present;   /* 0x20020714: CAN charger connected */
+    bool     chg_full_lock;         /* 0x200208E0: Full-charge / charge-stop lock */
+    bool     chg_inhibit;           /* 0x20020716: Charge prohibit flag */
+    bool     sec_chg_guard_block;   /* 0x2002083A: V3.0 secondary charge guard block */
+    bool     chg_mos_fault;         /* 0x200215A0+0x44: Master CHG MOS fault */
+    bool     dsg_mos_fault;         /* 0x200215A0+0x45: Master DSG MOS fault */
     bool     dsg_inhibit_flag;      /* [0x2002053E + 0x10] */
     uint8_t  remote_ctrl_flags;     /* [0x2002053E + 0x08] */
     uint8_t  comm_mode_state;       /* [0x20020543] */

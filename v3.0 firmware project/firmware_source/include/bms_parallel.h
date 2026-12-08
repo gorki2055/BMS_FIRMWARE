@@ -5,7 +5,12 @@
 #include <stdbool.h>
 #include "bms_types.h"
 
-/* V3.0 @ 0x08012248 (FUN_08011a60_v30), 0x0801B318 (FUN_0801a848_v30) */
+/* Internal Parallel Bus Standard 11-bit CAN IDs (FUN_08011474_v30 @ 0x08011C4C) */
+#define BMS_PARALLEL_CAN_ID_MASTER_CMD  0x00000101UL /* Master -> Slave command (0x47/0x48) */
+#define BMS_PARALLEL_CAN_ID_SLAVE_STAT  0x00000102UL /* Slave -> Master status (0xC7/0xC8) */
+#define BMS_PARALLEL_CAN_ID_SLAVE_VI    0x00000103UL /* Slave -> Master voltage/current */
+
+/* Legacy simplified voltage-delta stub (kept for backward compatibility) */
 typedef struct {
     uint8_t pack_sid;        /* 0x14 Master / 0x1D Slave */
     bool    is_master;
@@ -16,6 +21,41 @@ typedef struct {
     bool    allow_dsg_join;
 } BmsParallelState;
 
+/* Raw V3.0 dual-pack charging priority & isolation handover state
+ * (FUN_08011a60_v30 @ 0x08012248, FUN_08011474_v30 @ 0x08011C4C)
+ */
+typedef struct {
+    uint8_t  parallel_count;        /* 0x20020665: 1 = single, 2 = dual parallel confirmed */
+    uint8_t  rx_handshake_mask;     /* 0x200206A9: bit0=0x102(0xC7), bit1=0x102(0xC8), bit2=0x103 (>=7 ready) */
+    bool     chg_mode_init;         /* p+0x2A: charging priority mode initialized */
+    uint8_t  chg_active_pack;       /* p+0x0A: 0=init, 1=Master (Bat1), 2=Slave (Bat2) */
+    uint8_t  chg_handover_sub;      /* p+0x2E: 0=isolation handover, 1=steady-state charging */
+    bool     master_to_slave_flag;  /* p+0x2F: V3.0 one-shot Master->Slave switch at spec.param_b (10% SOC) */
+    bool     slave_uvp_rescue_flag; /* p+0x30: V3.0 Slave UVP rescue flag (switch to Master at >=10% SOC) */
+    uint8_t  slave_cmd;             /* p+0x0C: command byte sent to Slave in 0x101 byte 3 */
+    uint8_t  slave_sub_code;        /* p+0x0D: sub-step code sent in 0x101 byte 4 (0x80..0x87) */
+
+    /* Decoded Slave telemetry from CAN 0x102 / 0x103 (FUN_08011474_v30) */
+    bool     peer_chg_mos_on;       /* 0x200206A3: 0x102 byte 1 bit 0 */
+    bool     peer_dsg_mos_on;       /* 0x200206A2: 0x102 byte 1 bit 1 */
+    bool     peer_chg_allowed;      /* 0x200206A0: 0x102 byte 1 bit 2 */
+    bool     peer_dsg_allowed;      /* 0x200206A1: 0x102 byte 1 bit 3 */
+    bool     peer_chg_mos_fault;    /* 0x200206A4: 0x102 byte 1 bit 4 */
+    bool     peer_dsg_mos_fault;    /* 0x200206A5: 0x102 byte 1 bit 5 */
+    bool     peer_in_uvp;           /* 0x200206A8: 0x102 byte 2 bit 6 */
+    uint8_t  peer_soc_pct;          /* 0x200206A6: 0x102 byte 3 */
+    int32_t  peer_max_temp_c;       /* 0x200206B8: 0x102 byte 4 - 40 */
+    int32_t  peer_min_temp_c;       /* 0x200206BC: 0x102 byte 5 - 40 */
+    uint32_t peer_pack_mv;          /* 0x103 bytes 0..3 */
+} BmsParallelChargeCtx;
+
 void bms_parallel_arbitrate(const BmsBatterySpecConfig *spec, BmsParallelState *ps);
+void bms_parallel_v30_init(BmsParallelChargeCtx *pc);
+bool bms_parallel_v30_process_can_rx(BmsParallelChargeCtx *pc, BmsRuntimeState *rt,
+                                     BmsProtectionState *prot, uint32_t can_id,
+                                     const uint8_t *data, uint8_t dlc);
+bool bms_parallel_v30_charge_step(BmsParallelChargeCtx *pc, BmsRuntimeState *rt,
+                                  BmsProtectionState *prot, const BmsBatterySpecConfig *spec,
+                                  uint8_t out_cmd_101[8]);
 
 #endif /* BMS_PARALLEL_H */

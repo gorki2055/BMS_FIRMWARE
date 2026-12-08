@@ -375,6 +375,136 @@ static void test_comm_spec_can_parallel_afe(void) {
     EXPECT_EQ_INT(dvc1124_crc8((const uint8_t *)"\x01", 1U), 0x07);
 }
 
+static void test_v30_dual_pack_charging_and_j1939(void) {
+    bms_storage_init();
+    BmsBatterySpecConfig spec = {0};
+    bms_spec_config_load_or_init(&spec); /* param_a = 5, param_b = 10 */
+    BmsDecodedDefaults def = {0};
+    bms_factory_defaults_unpack(g_v30_default_ee_0x20, g_v30_default_ee_0x120,
+                                g_v30_default_ee_0xb4, &def); /* cell_ovp = 4.15V -> 87.15V (872 * 0.1V), chg_ocp = 37A */
+
+    BmsParallelChargeCtx pc;
+    bms_parallel_v30_init(&pc);
+    BmsRuntimeState rt = make_nominal_rt();
+    BmsProtectionState prot = {0};
+    rt.parallel_sid    = BMS_CAN_SID_MASTER;
+    rt.chg_mode_active = true;
+    rt.soc_pct         = 5U; /* Below param_b = 10% */
+    prot.cell_uvp      = 1U; /* Master alone in UVP -> cleared during 0x82 */
+
+    /* Complete 3-frame Slave handshake: 0x102(0xC7), 0x102(0xC8), 0x103 */
+    uint8_t s102_c7[8] = { 0xC7, 0x04, 0x00, 40, 45, 45, 0, 0 }; /* chg_allowed=1, SOC=40%, T=5C */
+    uint8_t s102_c8[8] = { 0xC8, 0x04, 0x00, 40, 45, 45, 0, 0 };
+    uint8_t s103_vi[8] = { 0xA0, 0x29, 0x01, 0x00, 0, 0, 0, 0 };
+    EXPECT_TRUE(bms_parallel_v30_process_can_rx(&pc, &rt, &prot, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_c7, 8U));
+    EXPECT_TRUE(bms_parallel_v30_process_can_rx(&pc, &rt, &prot, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_c8, 8U));
+    EXPECT_TRUE(bms_parallel_v30_process_can_rx(&pc, &rt, &prot, BMS_PARALLEL_CAN_ID_SLAVE_VI,   s103_vi, 8U));
+    EXPECT_EQ_INT(pc.parallel_count, 2);
+    EXPECT_EQ_INT(pc.rx_handshake_mask, 7);
+
+    /* 1. Normal V3.0 start: Master first (flag_0x2f = 1), 0x82 clears Master UVP -> 0x83 -> 0x84 */
+    uint8_t cmd101[8] = {0};
+    bms_parallel_v30_charge_step(&pc, &rt, &prot, &spec, cmd101); /* Case 0 -> Master (1) */
+    EXPECT_EQ_INT(pc.chg_active_pack, 1);
+    EXPECT_TRUE(pc.master_to_slave_flag && !pc.slave_uvp_rescue_flag);
+
+    bms_parallel_v30_charge_step(&pc, &rt, &prot, &spec, cmd101); /* Handover sub 0: clears Master UVP -> sub 1 */
+    EXPECT_EQ_INT(prot.cell_uvp, 0);
+    EXPECT_EQ_INT(pc.chg_handover_sub, 1);
+
+    bms_parallel_v30_charge_step(&pc, &rt, &prot, &spec, cmd101); /* Sub 1: Master DSG+CHG ON, Slave isolated (0x84) */
+    EXPECT_TRUE(rt.chg_fet_closed && rt.dsg_fet_closed);
+    EXPECT_EQ_INT(cmd101[3], 0);
+    EXPECT_EQ_INT(cmd101[4], 0x84);
+
+    /* 2. V3.0 NEW: Master SOC reaches spec.param_b (10%) -> one-shot switch to Slave (2) */
+    rt.soc_pct = 10U;
+    bms_parallel_v30_charge_step(&pc, &rt, &prot, &spec, cmd101);
+    EXPECT_EQ_INT(pc.chg_active_pack, 2);
+    EXPECT_EQ_INT(pc.chg_handover_sub, 0);
+    EXPECT_TRUE(!pc.master_to_slave_flag);
+
+    /* Isolation handover to Slave: 0x85/0x86 -> Slave confirms DSG ON -> Master DSG OFF -> 0x87 */
+    bms_parallel_v30_charge_step(&pc, &rt, &prot, &spec, cmd101);
+    EXPECT_TRUE(!rt.chg_fet_closed);
+    EXPECT_EQ_INT(cmd101[3], 6);
+    EXPECT_EQ_INT(cmd101[4], 0x86);
+    uint8_t s102_dsg[8] = { 0xC8, 0x06, 0x00, 40, 45, 45, 0, 0 }; /* peer_dsg_mos_on=1 */
+    bms_parallel_v30_process_can_rx(&pc, &rt, &prot, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_dsg, 8U);
+    bms_parallel_v30_charge_step(&pc, &rt, &prot, &spec, cmd101);
+    EXPECT_TRUE(!rt.dsg_fet_closed && pc.chg_handover_sub == 1U);
+    bms_parallel_v30_charge_step(&pc, &rt, &prot, &spec, cmd101);
+    EXPECT_EQ_INT(cmd101[3], 3);
+    EXPECT_EQ_INT(cmd101[4], 0x87);
+
+    /* 3. V3.0 NEW: Slave in UVP (even while Master is NOT in UVP) -> Slave pre-charges first to 10% */
+    bms_parallel_v30_init(&pc);
+    rt = make_nominal_rt();
+    memset(&prot, 0, sizeof(prot));
+    rt.parallel_sid    = BMS_CAN_SID_MASTER;
+    rt.chg_mode_active = true;
+    rt.soc_pct         = 50U;
+    uint8_t s102_uvp[8] = { 0xC7, 0x04, 0x40, 6, 65, 65, 0, 0 }; /* peer_in_uvp=1, SOC=6% */
+    bms_parallel_v30_process_can_rx(&pc, &rt, &prot, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_uvp, 8U);
+    s102_uvp[0] = 0xC8;
+    bms_parallel_v30_process_can_rx(&pc, &rt, &prot, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_uvp, 8U);
+    bms_parallel_v30_process_can_rx(&pc, &rt, &prot, BMS_PARALLEL_CAN_ID_SLAVE_VI,   s103_vi,  8U);
+    bms_parallel_v30_charge_step(&pc, &rt, &prot, &spec, cmd101);
+    EXPECT_EQ_INT(pc.chg_active_pack, 2);
+    EXPECT_TRUE(pc.slave_uvp_rescue_flag);
+    /* Slave reaches 10% -> switches back to Master (1) and clears slave_uvp_rescue_flag */
+    uint8_t s102_10[8] = { 0xC8, 0x07, 0x00, 10, 65, 65, 0, 0 };
+    bms_parallel_v30_process_can_rx(&pc, &rt, &prot, BMS_PARALLEL_CAN_ID_SLAVE_STAT, s102_10, 8U);
+    bms_parallel_v30_charge_step(&pc, &rt, &prot, &spec, cmd101);
+    EXPECT_EQ_INT(pc.chg_active_pack, 1);
+    EXPECT_TRUE(!pc.slave_uvp_rescue_flag);
+
+    /* 4. V3.0 J1939 Charger Delegation (0x1806E5F4, FUN_0801a848_v30) with filtered temps */
+    BmsFilteredTemp ft = { 24, 25, 4U, false };
+    BmsCanFrame jf;
+    /* 4a. Slave suppresses TX when parallel_count == 2 */
+    rt.parallel_sid = BMS_CAN_SID_SLAVE;
+    EXPECT_TRUE(!bms_can_build_j1939_charger_frame(&rt, &prot, &ft, &pc, &def, &jf));
+    rt.parallel_sid = BMS_CAN_SID_MASTER;
+
+    /* 4b. Zero-current handover (both CHG FETs OFF -> 0.0A, stop = 0) */
+    rt.chg_fet_closed  = false;
+    pc.peer_chg_mos_on = false;
+    EXPECT_TRUE(bms_can_build_j1939_charger_frame(&rt, &prot, &ft, &pc, &def, &jf));
+    EXPECT_EQ_INT(jf.std_or_ext_id, BMS_CAN_ID_J1939_CHARGER);
+    EXPECT_EQ_INT(((uint16_t)jf.data[0] << 8) | jf.data[1], 872); /* 4.15V * 21 = 87.15V -> 872 */
+    EXPECT_EQ_INT(((uint16_t)jf.data[2] << 8) | jf.data[3], 0);
+    EXPECT_EQ_INT(jf.data[4], 0);
+
+    /* 4c. Master only ON (50% @ 25C = 35.0A -> 350) */
+    rt.chg_fet_closed = true;
+    EXPECT_TRUE(bms_can_build_j1939_charger_frame(&rt, &prot, &ft, &pc, &def, &jf));
+    EXPECT_EQ_INT(((uint16_t)jf.data[2] << 8) | jf.data[3], 350);
+
+    /* 4d. Slave only ON (40% @ 5C = 14.0A -> 140) */
+    rt.chg_fet_closed   = false;
+    pc.peer_chg_mos_on  = true;
+    pc.peer_soc_pct     = 40U;
+    pc.peer_max_temp_c  = 5;
+    pc.peer_min_temp_c  = 5;
+    EXPECT_TRUE(bms_can_build_j1939_charger_frame(&rt, &prot, &ft, &pc, &def, &jf));
+    EXPECT_EQ_INT(((uint16_t)jf.data[2] << 8) | jf.data[3], 140);
+
+    /* 4e. Both ON -> Sum (35.0A + 14.0A = 49.0A -> 490) */
+    rt.chg_fet_closed = true;
+    EXPECT_TRUE(bms_can_build_j1939_charger_frame(&rt, &prot, &ft, &pc, &def, &jf));
+    EXPECT_EQ_INT(((uint16_t)jf.data[2] << 8) | jf.data[3], 490);
+
+    /* 4f. Both full/faulted -> STOP (data[4] = 1, 0.0A) */
+    rt.chg_fet_closed   = false;
+    pc.peer_chg_mos_on  = false;
+    pc.peer_chg_allowed = false;
+    prot.cell_ovp       = 1U;
+    EXPECT_TRUE(bms_can_build_j1939_charger_frame(&rt, &prot, &ft, &pc, &def, &jf));
+    EXPECT_EQ_INT(((uint16_t)jf.data[2] << 8) | jf.data[3], 0);
+    EXPECT_EQ_INT(jf.data[4], 1);
+}
+
 int main(void) {
     test_factory_defaults_unpack();
     test_ntc_median_filter();
@@ -384,6 +514,7 @@ int main(void) {
     test_remote_control_reset_and_shutdown();
     test_soh_and_ocv_and_crate();
     test_comm_spec_can_parallel_afe();
+    test_v30_dual_pack_charging_and_j1939();
 
     printf("BMS V3.0 Tests: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

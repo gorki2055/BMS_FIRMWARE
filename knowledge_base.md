@@ -456,6 +456,22 @@ Implemented in [`bms_can_send_charger_demand()`](file:///d:/kushal/projects/bms%
 - **Active Pack Routing:** Computes charge current via `FUN_080103c8` (`min_temp < 0 ? min_temp : max_temp`) from **Master only** (`master_mos`), **Slave only** (`slave_mos`, using `0x102` SOC/temps), or **Master + Slave sum** (`master_mos && slave_mos`).
 - **Both Full / Faulted:** When Master is blocked and `!slave_mos && !peer_chg_allowed`, Master transmits **`0.0 A`** with **`Byte 4 = 1` (Charge Stop)**.
 
+### 7.4 V28 vs. V3.0 Charging & Parallel Logic Differences
+
+Verified directly from the raw V28 (`0x08011A60`, `0x0801A848`) and V3.0 (`0x08012248`, `0x0801B318`) binaries (see also [`v3.0 firmware project/docs/V28_vs_V30_CHANGELOG.md`](file:///d:/kushal/projects/bms%20firmware%20reverse%20engineering/v3.0%20firmware%20project/docs/V28_vs_V30_CHANGELOG.md)):
+
+| Area | V28 Raw Binary | V3.0 Raw Binary |
+| :--- | :--- | :--- |
+| **SN Arbitration (`FUN_0800c108`) & `0x101`/`0x102`/`0x103` Parser (`FUN_08011474`)** | Capacity (`[6..8]`) first $\rightarrow$ Date/Seq tie-breaker; `0x101` Slave `case 0..6`. | **100% bit-identical** (`RELOCATED_IDENTICAL` at `0x0800C3A0` & `0x08011C4C`). |
+| **Isolation Handshake (`0x82`–`0x87`)** | Break-before-make, `0.0 A` zero-current, `0x102` closed-loop confirmation. | **100% identical** (`0x82`–`0x87`, `0x80`/`0x81` fault overrides). |
+| **Normal Dual-Pack Charging Sequence** | Master charges `0% -> 100%` first, then Slave `0% -> 100%`. | Master charges to `spec.param_b` (default **`10%` SOC**, `EEPROM 0x54` / `0x200206E4`) $\rightarrow$ one-shot switch (`p+0x2F`) to **Slave `-> 100%`** $\rightarrow$ returns to **Master `10% -> 100%`**. |
+| **Slave in UVP Pre-Charge Priority** | Slave only pre-charges first if **both** Master and Slave are in UVP. | **Anytime Slave is in UVP** (`0x200206A8 != 0`), Slave **always** pre-charges first (`p+0x30`) to **`>= 10%` SOC**, then switches to Master. |
+| **Master UVP Latch Clear** | Cleared once during Case 0 initial selection. | Cleared inside handshake step **`0x82`** right after `peer_chg_mos_on == 0`. |
+| **Discharge Reserve Switch Threshold** | Hardcoded **`5%` SOC**. | **EEPROM-configurable** via `spec.param_a` (`EEPROM 0x52` / `0x200206E3`, default **`5%`**). |
+| **Extra Parallel Block Guard** | Standard OVP / UVP / OCP / Temp faults. | Adds **`0x2002083A`** (`sec_chg_guard_block` — V3.0 secondary temp & thermal-runaway `0xD3`/`0xD4`/`0xD5` guard). |
+| **J1939 `0x1806E5F4` Temp Input & Delegation** | Raw NTC min/max temps; identical Master/Slave/Sum/0A/STOP delegation. | **Median/outlier-filtered** `min_temp_c` (`0x2002089C`) / `max_temp_c` (`0x200208A0`); identical dual-pack delegation. |
+| **Factory Charging Envelope** | Cell OVP `4.25 V` (`87.15 V` full / `1.75 A` tail), Chg OCP `70 A`, Chg OT `60°C`, Bal `4.00 V`. | Tightened to Cell OVP **`4.15 V`** (`85.05 V` full / **`3.50 A`** tail), Chg OCP **`37 A`**, Chg OT **`45°C`**, Bal **`3.90 V`**. |
+
 ---
 
 ## 8. Clean C Reconstruction Guidelines & Verification

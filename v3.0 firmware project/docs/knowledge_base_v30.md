@@ -109,3 +109,19 @@ Operates on filtered NTC min/max temperatures (`0x2002089C`/`0x200208A0`):
 - **UART / BLE / RS485 (`0xEA 0xD1`, `FUN_0801ca54_v30 @ 0x0801D5A4`):** Supports **CMD `0x28`** read (`0x0802413C`, 22-byte body + 2-byte CRC) and `0xFF 0x12` write (`0x08024280`, ACKs `0xFF 0xFF`), persisting `spec_float`, `spec_u16`, `param_a <= 100`, `param_b <= 100` as 2-byte Big-Endian `val × 100` at EEPROM `0x4E`, `0x50`, `0x52`, `0x54`.
 - **Super-loop:** `0x080223B0` (`FUN_08021748_v30`).
 - **LED SOC Bar-Graph (`FUN_0800fc48` + `FUN_0800d960/f610/17cc8/20684`):** Removed in V3.0.
+
+---
+
+## 6. Dual-Pack Parallel Charging Priority, Isolation Handshake & J1939 Delegation
+
+- **Unchanged from V28 (`RELOCATED_IDENTICAL`):**
+  - Serial number role arbitration (`FUN_0800c108` $\rightarrow$ `0x0800C3A0`).
+  - Internal parallel CAN parser (`0x101`/`0x102`/`0x103`) & Slave `case 0..6` MOSFET executor (`FUN_08011474` $\rightarrow$ `0x08011C4C`).
+  - Break-before-make isolation handshake (`0x82`/`0x83`/`0x84` for Master, `0x85`/`0x86`/`0x87` for Slave, `0x80`/`0x81` fault overrides).
+- **V3.0 Upgrades in `FUN_08011a60_v30` (`@ 0x08012248`, ported in `src/bms_parallel.c`):**
+  - **Slave UVP Always Pre-Charges First:** Anytime `peer_in_uvp` (`0x200206A8`) is set (even if Master is healthy), Slave charges first (`p+0x30 = 1`) until Slave reaches **`>= 10%` SOC**, then switches to Master.
+  - **One-Shot Master $\rightarrow$ Slave Switch at `spec.param_b`:** On normal Master start (`p+0x2F = 1`), once **Master SOC `>= spec.param_b`** (`0x200206E4`, default `10%`, EEPROM `0x54`), Master performs a one-shot switch to Slave so Slave charges to 100% first, then switches back to finish Master to 100%.
+  - **Configurable Discharge Reserve (`spec.param_a`):** Discharge reserve threshold uses `spec.param_a` (`0x200206E3`, default `5%`, EEPROM `0x52`) instead of a hardcoded 5%.
+  - **Master UVP Clear in `0x82` & `0x2002083A` Guard:** Clears Master UVP latches during handshake `0x82` (`0x08012804..0x08012830`) and checks V3.0 secondary guard `0x2002083A` (`sec_chg_guard_block`).
+- **V3.0 J1939 Charger Delegation (`FUN_0801a848_v30 @ 0x0801B318`, `0x1806E5F4`, ported in `src/bms_can.c`):**
+  - Identical dual-pack delegation (Slave silent when `parallel_count >= 2`, `0.0 A` zero-current handover, Master/Slave/Sum routing, Both-Full STOP `Byte 4 = 1`), upgraded to use **median-filtered** `min_temp_c` (`0x2002089C`) and `max_temp_c` (`0x200208A0`).
