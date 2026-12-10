@@ -9,6 +9,15 @@
 #define BMS_PARALLEL_CAN_ID_MASTER_CMD  0x00000101UL /* Master -> Slave command (0x47/0x48) */
 #define BMS_PARALLEL_CAN_ID_SLAVE_STAT  0x00000102UL /* Slave -> Master status (0xC7/0xC8) */
 #define BMS_PARALLEL_CAN_ID_SLAVE_VI    0x00000103UL /* Slave -> Master voltage/current */
+#define BMS_PARALLEL_CAN_ID_SN_0        0x00000104UL /* Serial number bytes 0..7 (FUN_0801ca08_v30) */
+#define BMS_PARALLEL_CAN_ID_SN_1        0x00000105UL /* Serial number bytes 8..15 (FUN_0801ca08_v30) */
+#define BMS_PARALLEL_CAN_ID_SN_2        0x00000106UL /* Serial number bytes 16..23 (FUN_0801ca08_v30) */
+
+/* Return bitmask from bms_parallel_v30_arb_step() */
+#define BMS_PARALLEL_TX_NONE            0x00U
+#define BMS_PARALLEL_TX_SN_104_106      0x01U
+#define BMS_PARALLEL_TX_CMD_101         0x02U
+#define BMS_PARALLEL_TX_SLAVE_102_103   0x04U
 
 /* Legacy simplified voltage-delta stub (kept for backward compatibility) */
 typedef struct {
@@ -47,10 +56,32 @@ typedef struct {
     int32_t  peer_max_temp_c;       /* 0x200206B8: 0x102 byte 4 - 40 */
     int32_t  peer_min_temp_c;       /* 0x200206BC: 0x102 byte 5 - 40 */
     uint32_t peer_pack_mv;          /* 0x103 bytes 0..3 */
+
+    /* Arbitration & handshake timeout state (FUN_08010f38_v30 @ 0x08011190..0x080113E0) */
+    uint8_t  arb_state;             /* r4+0x05: 0=init burst, 1=steady, 2=join handshake */
+    uint8_t  arb_init_cnt;          /* r4+0x06: 0..15 init burst / 0..20 arb fallback */
+    uint8_t  master_join_retry_cnt; /* r4+0x07: 0..12 retries -> event 0xB5 */
+    uint8_t  slave_join_retry_cnt;  /* r4+0x08: 0..10 retries -> event 0xB7 */
+    bool     master_join_failed;    /* r4+0x25: Master join handshake timed out */
+    bool     slave_join_failed;     /* r4+0x27: Slave join handshake timed out (isolated) */
 } BmsParallelChargeCtx;
 
 void bms_parallel_arbitrate(const BmsBatterySpecConfig *spec, BmsParallelState *ps);
 void bms_parallel_v30_init(BmsParallelChargeCtx *pc);
+uint8_t bms_parallel_v30_eval_role(const uint8_t local_sn[24], const uint8_t peer_sn[24],
+                                   bool peer_sn_ready);
+void bms_parallel_v30_pack_serial_frames(const uint8_t local_sn[24],
+                                         uint8_t out_104[8], uint8_t out_105[8],
+                                         uint8_t out_106[8]);
+void bms_parallel_v30_pack_slave_status(const BmsRuntimeState *rt,
+                                        const BmsProtectionState *prot,
+                                        const BmsFilteredTemp *ft, uint8_t marker,
+                                        uint8_t out_102[8], uint8_t out_103[8]);
+uint8_t bms_parallel_v30_arb_step(BmsParallelChargeCtx *pc, BmsRuntimeState *rt,
+                                  const BmsProtectionState *prot, const BmsFilteredTemp *ft,
+                                  const uint8_t local_sn[24], const uint8_t peer_sn[24],
+                                  bool peer_sn_ready,
+                                  uint8_t out_frame_a[8], uint8_t out_frame_b[8]);
 bool bms_parallel_v30_process_can_rx(BmsParallelChargeCtx *pc, BmsRuntimeState *rt,
                                      BmsProtectionState *prot, uint32_t can_id,
                                      const uint8_t *data, uint8_t dlc);

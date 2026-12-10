@@ -505,6 +505,81 @@ static void test_v30_dual_pack_charging_and_j1939(void) {
     EXPECT_EQ_INT(jf.data[4], 1);
 }
 
+static void test_v30_parallel_arbitration_and_timeouts(void) {
+    BmsParallelChargeCtx pc;
+    BmsRuntimeState      rt;
+    BmsProtectionState   prot;
+    BmsFilteredTemp      ft;
+    uint8_t f_a[8], f_b[8], f_c[8];
+
+    memset(&rt, 0, sizeof(rt));
+    memset(&prot, 0, sizeof(prot));
+    memset(&ft, 0, sizeof(ft));
+    bms_parallel_v30_init(&pc);
+    ft.min_temp_c = 25;
+    ft.max_temp_c = 28;
+    rt.soc_pct    = 60U;
+    rt.pack_v     = 75.6f;
+
+    uint8_t sn_a[24] = "6495-S0704-006-26010001";
+    uint8_t sn_b[24] = "6495-S0704-006-26010002";
+
+    /* 1. Serial frame packing 0x104..0x106 */
+    bms_parallel_v30_pack_serial_frames(sn_a, f_a, f_b, f_c);
+    EXPECT_EQ_INT(memcmp(f_a, &sn_a[0], 8U), 0);
+    EXPECT_EQ_INT(memcmp(f_b, &sn_a[8], 8U), 0);
+    EXPECT_EQ_INT(memcmp(f_c, &sn_a[16], 8U), 0);
+
+    /* 2. Arbitration tie (duplicate serial -> returns 2, opens both MOSFETs, parallel_sid stays 0) */
+    EXPECT_EQ_INT(bms_parallel_v30_eval_role(sn_a, sn_a, true), 2U);
+    rt.parallel_sid   = 0U;
+    rt.chg_fet_closed = true;
+    rt.dsg_fet_closed = true;
+    uint8_t tx_mask = bms_parallel_v30_arb_step(&pc, &rt, &prot, &ft, sn_a, sn_a, true, f_a, f_b);
+    EXPECT_EQ_INT(tx_mask, BMS_PARALLEL_TX_SN_104_106);
+    EXPECT_EQ_INT(rt.parallel_sid, 0U);
+    EXPECT_TRUE(!rt.chg_fet_closed && !rt.dsg_fet_closed);
+
+    /* 3. Non-tie arbitration: sn_a < sn_b -> sn_a becomes Master (0x14), sn_b becomes Slave (0x1D) */
+    EXPECT_EQ_INT(bms_parallel_v30_eval_role(sn_a, sn_b, true), BMS_CAN_SID_MASTER);
+    EXPECT_EQ_INT(bms_parallel_v30_eval_role(sn_b, sn_a, true), BMS_CAN_SID_SLAVE);
+
+    /* 4. Master state==2 handshake timeout (12 retries + 1) -> state 1, master_join_failed, event 0xB5 */
+    rt.parallel_sid = BMS_CAN_SID_MASTER;
+    pc.arb_state    = 2U;
+    for (int i = 0; i < 12; i++) {
+        tx_mask = bms_parallel_v30_arb_step(&pc, &rt, &prot, &ft, sn_a, sn_b, true, f_a, f_b);
+        EXPECT_EQ_INT(tx_mask, BMS_PARALLEL_TX_CMD_101);
+        EXPECT_EQ_INT(f_a[0], 0x48U);
+    }
+    tx_mask = bms_parallel_v30_arb_step(&pc, &rt, &prot, &ft, sn_a, sn_b, true, f_a, f_b);
+    EXPECT_EQ_INT(tx_mask, BMS_PARALLEL_TX_NONE);
+    EXPECT_EQ_INT(pc.arb_state, 1U);
+    EXPECT_TRUE(pc.master_join_failed);
+    EXPECT_EQ_INT(bms_event_log_last(), BMS_EVT_PARALLEL_MASTER_TMO);
+
+    /* 5. Slave state==2 handshake timeout (10 retries + 1) -> state 1, slave_join_failed, event 0xB7,
+     *    and on next tick in state==1 Slave unconditionally packs 0x102 (0xC7) + 0x103 */
+    rt.parallel_sid = BMS_CAN_SID_SLAVE;
+    pc.arb_state    = 2U;
+    for (int i = 0; i < 10; i++) {
+        tx_mask = bms_parallel_v30_arb_step(&pc, &rt, &prot, &ft, sn_b, sn_a, true, f_a, f_b);
+        EXPECT_EQ_INT(tx_mask, BMS_PARALLEL_TX_NONE);
+    }
+    tx_mask = bms_parallel_v30_arb_step(&pc, &rt, &prot, &ft, sn_b, sn_a, true, f_a, f_b);
+    EXPECT_EQ_INT(tx_mask, BMS_PARALLEL_TX_NONE);
+    EXPECT_EQ_INT(pc.arb_state, 1U);
+    EXPECT_TRUE(pc.slave_join_failed);
+    EXPECT_EQ_INT(bms_event_log_last(), BMS_EVT_PARALLEL_SLAVE_TMO);
+
+    tx_mask = bms_parallel_v30_arb_step(&pc, &rt, &prot, &ft, sn_b, sn_a, true, f_a, f_b);
+    EXPECT_EQ_INT(tx_mask, BMS_PARALLEL_TX_SLAVE_102_103);
+    EXPECT_EQ_INT(f_a[0], 0xC7U);
+    EXPECT_EQ_INT(f_a[3], 60U);
+    EXPECT_EQ_INT(f_a[4], 68U); /* 28 + 40 */
+    EXPECT_EQ_INT(f_a[5], 65U); /* 25 + 40 */
+}
+
 int main(void) {
     test_factory_defaults_unpack();
     test_ntc_median_filter();
@@ -515,6 +590,7 @@ int main(void) {
     test_soh_and_ocv_and_crate();
     test_comm_spec_can_parallel_afe();
     test_v30_dual_pack_charging_and_j1939();
+    test_v30_parallel_arbitration_and_timeouts();
 
     printf("BMS V3.0 Tests: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

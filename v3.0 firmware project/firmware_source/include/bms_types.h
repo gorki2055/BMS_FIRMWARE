@@ -23,6 +23,8 @@ typedef enum {
     BMS_EVT_AFE_FAULT_22          = 0x22,
     BMS_EVT_CELL_IMBALANCE        = 0x25,
     BMS_EVT_REMOTE_RESET          = 0x64, /* 0x08017FBC bit 0 */
+    BMS_EVT_PARALLEL_MASTER_TMO   = 0xB5, /* 0x0801132C (FUN_08010f38_v30) */
+    BMS_EVT_PARALLEL_SLAVE_TMO    = 0xB7, /* 0x080113D4 (FUN_08010f38_v30) */
     BMS_EVT_REMOTE_SHUT_B5        = 0xBE, /* 0x08017FBC bit 5 */
     BMS_EVT_REMOTE_SHUT_B4        = 0xC0, /* 0x08017FBC bit 4 */
     BMS_EVT_TEMP_JUMP_NTC         = 0xD3, /* 0x08011694 */

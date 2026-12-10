@@ -107,6 +107,8 @@ typedef enum {
 #define BMS_EVENT_CAN_IAP               0x84U  /* CAN firmware upgrade reset */
 #define BMS_EVENT_AFE_ALERT_TRIP        0xA0U  /* DVC1124 hardware ALERT pin asserted >4 ticks (FUN_08009024) */
 #define BMS_EVENT_AFE_ALERT_CLEAR       0xA1U  /* DVC1124 hardware ALERT pin cleared >4 ticks (FUN_08009024) */
+#define BMS_EVENT_PARALLEL_MASTER_TMO   0xB5U  /* Parallel join handshake timeout on Master (FUN_08010f38) */
+#define BMS_EVENT_PARALLEL_SLAVE_TMO    0xB7U  /* Parallel join handshake timeout on Slave (FUN_08010f38) */
 #define BMS_EVENT_PRECHARGE_FAIL        0xBEU  /* Pre-charge timeout fault (FUN_0801647c) */
 
 /* Black-Box Fault Bit Indices (param_1 of FUN_08019844 -> bytes 0x17..0x19) */

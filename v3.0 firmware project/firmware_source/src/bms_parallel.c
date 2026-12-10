@@ -1,4 +1,5 @@
 #include "bms_parallel.h"
+#include "bms_storage.h"
 #include <math.h>
 #include <string.h>
 
@@ -290,4 +291,220 @@ bool bms_parallel_v30_charge_step(BmsParallelChargeCtx *pc, BmsRuntimeState *rt,
     }
 
     return false;
+}
+
+/* Raw V3.0 @ 0x0800C3A0 (FUN_0800c108_v30): Exact serial-number role arbitration.
+ * Returns: 0 = no peer ready, 2 = identical serial tie, 0x14 = Master, 0x1D = Slave.
+ */
+uint8_t bms_parallel_v30_eval_role(const uint8_t local_sn[24], const uint8_t peer_sn[24],
+                                   bool peer_sn_ready) {
+    if (!peer_sn_ready || !local_sn || !peer_sn) {
+        return 0U;
+    }
+
+    uint32_t local_cap = ((uint32_t)local_sn[6] << 16) | ((uint32_t)local_sn[7] << 8) | local_sn[8];
+    uint32_t peer_cap  = ((uint32_t)peer_sn[6]  << 16) | ((uint32_t)peer_sn[7]  << 8) | peer_sn[8];
+    if (local_cap > peer_cap) {
+        return BMS_CAN_SID_MASTER;
+    }
+    if (local_cap < peer_cap) {
+        return BMS_CAN_SID_SLAVE;
+    }
+
+    uint16_t l1 = (uint16_t)(((uint16_t)local_sn[0x0F] << 8) | local_sn[0x10]);
+    uint16_t p1 = (uint16_t)(((uint16_t)peer_sn[0x0F]  << 8) | peer_sn[0x10]);
+    if (l1 < p1) return BMS_CAN_SID_MASTER;
+    if (l1 > p1) return BMS_CAN_SID_SLAVE;
+
+    uint16_t l2 = (uint16_t)(((uint16_t)local_sn[0x11] << 8) | local_sn[0x12]);
+    uint16_t p2 = (uint16_t)(((uint16_t)peer_sn[0x11]  << 8) | peer_sn[0x12]);
+    if (l2 < p2) return BMS_CAN_SID_MASTER;
+    if (l2 > p2) return BMS_CAN_SID_SLAVE;
+
+    uint16_t l3 = (uint16_t)(((uint16_t)local_sn[0x13] << 8) | local_sn[0x14]);
+    uint16_t p3 = (uint16_t)(((uint16_t)peer_sn[0x13]  << 8) | peer_sn[0x14]);
+    if (l3 < p3) return BMS_CAN_SID_MASTER;
+    if (l3 > p3) return BMS_CAN_SID_SLAVE;
+
+    uint32_t l4 = ((uint32_t)local_sn[0x15] << 16) | ((uint32_t)local_sn[0x16] << 8) | local_sn[0x17];
+    uint32_t p4 = ((uint32_t)peer_sn[0x15]  << 16) | ((uint32_t)peer_sn[0x16]  << 8) | peer_sn[0x17];
+    if (l4 < p4) return BMS_CAN_SID_MASTER;
+    if (l4 > p4) return BMS_CAN_SID_SLAVE;
+
+    return 2U; /* Tie / duplicate serial number */
+}
+
+/* Raw V3.0 @ 0x0801D558 (FUN_0801ca08_v30): Pack 24-byte serial into 0x104, 0x105, 0x106 */
+void bms_parallel_v30_pack_serial_frames(const uint8_t local_sn[24],
+                                         uint8_t out_104[8], uint8_t out_105[8],
+                                         uint8_t out_106[8]) {
+    if (!local_sn) return;
+    if (out_104) memcpy(out_104, &local_sn[0],  8U);
+    if (out_105) memcpy(out_105, &local_sn[8],  8U);
+    if (out_106) memcpy(out_106, &local_sn[16], 8U);
+}
+
+/* Raw V3.0 @ 0x0801FC54 (FUN_0801f044_v30): Pack Slave status (0x102) and pack V/I (0x103) */
+void bms_parallel_v30_pack_slave_status(const BmsRuntimeState *rt,
+                                        const BmsProtectionState *prot,
+                                        const BmsFilteredTemp *ft, uint8_t marker,
+                                        uint8_t out_102[8], uint8_t out_103[8]) {
+    if (!rt || !prot || !ft) return;
+
+    if (out_102) {
+        memset(out_102, 0, 8U);
+        out_102[0] = marker; /* 0xC7 (199) or 0xC8 (200) */
+        uint8_t b1 = 0U;
+        if (rt->chg_fet_closed) b1 |= 0x01U;
+        if (rt->dsg_fet_closed) b1 |= 0x02U;
+        if (!v30_master_charge_blocked(rt, prot)) b1 |= 0x04U;
+        if (prot->cell_uvp == 0U && prot->pack_uvp == 0U &&
+            prot->dsg_ot == 0U   && prot->dsg_ut == 0U   &&
+            prot->mos_ot == 0U   && !rt->dsg_inhibit_flag) {
+            b1 |= 0x08U;
+        }
+        if (rt->chg_mos_fault) b1 |= 0x10U;
+        if (rt->dsg_mos_fault) b1 |= 0x20U;
+        out_102[1] = b1;
+
+        uint8_t b2 = 0U;
+        if (rt->chg_mode_active)     b2 |= 0x01U;
+        if (rt->can_charger_present) b2 |= 0x20U;
+        if (prot->cell_uvp != 0U || prot->pack_uvp != 0U) b2 |= 0x40U;
+        if (prot->cell_ovp != 0U || prot->pack_ovp != 0U) b2 |= 0x80U;
+        out_102[2] = b2;
+
+        out_102[3] = rt->soc_pct;
+        out_102[4] = (uint8_t)(ft->max_temp_c + 40);
+        out_102[5] = (uint8_t)(ft->min_temp_c + 40);
+    }
+
+    if (out_103) {
+        memset(out_103, 0, 8U);
+        uint32_t v_mv = (rt->pack_v > 0.0f) ? (uint32_t)(rt->pack_v * 1000.0f + 0.5f) : 0U;
+        int32_t  i_ma = (int32_t)(rt->pack_current_a * 1000.0f);
+        out_103[0] = (uint8_t)(v_mv & 0xFFU);
+        out_103[1] = (uint8_t)((v_mv >> 8) & 0xFFU);
+        out_103[2] = (uint8_t)((v_mv >> 16) & 0xFFU);
+        out_103[3] = (uint8_t)((v_mv >> 24) & 0xFFU);
+        out_103[4] = (uint8_t)((uint32_t)i_ma & 0xFFU);
+        out_103[5] = (uint8_t)(((uint32_t)i_ma >> 8) & 0xFFU);
+        out_103[6] = (uint8_t)(((uint32_t)i_ma >> 16) & 0xFFU);
+        out_103[7] = (uint8_t)(((uint32_t)i_ma >> 24) & 0xFFU);
+    }
+}
+
+/* Raw V3.0 @ 0x08011190..0x080113E0 (FUN_08010f38_v30):
+ * Parallel arbitration tie MOSFET cutoff, 20-tick role assignment / fallback,
+ * Master 12-retry timeout (0xB5), Slave 10-retry timeout (0xB7), and Slave
+ * unconditional 0x102 (0xC7) + 0x103 TX in state 1 even when slave_join_failed.
+ */
+uint8_t bms_parallel_v30_arb_step(BmsParallelChargeCtx *pc, BmsRuntimeState *rt,
+                                  const BmsProtectionState *prot, const BmsFilteredTemp *ft,
+                                  const uint8_t local_sn[24], const uint8_t peer_sn[24],
+                                  bool peer_sn_ready,
+                                  uint8_t out_frame_a[8], uint8_t out_frame_b[8]) {
+    if (!pc || !rt || !prot || !ft) {
+        return BMS_PARALLEL_TX_NONE;
+    }
+
+    if (rt->parallel_sid == 0U) {
+        uint8_t role = bms_parallel_v30_eval_role(local_sn, peer_sn, peer_sn_ready);
+        if (role == 0U || role == 1U) {
+            pc->arb_init_cnt++;
+            if (pc->arb_init_cnt >= 20U) {
+                pc->arb_state    = 0U;
+                pc->arb_init_cnt = 0U;
+                rt->parallel_sid = BMS_CAN_SID_MASTER;
+            }
+            return BMS_PARALLEL_TX_SN_104_106;
+        }
+        if (role == 2U) {
+            /* Tie: open both CHG & DSG MOSFETs, leave parallel_sid = 0 */
+            rt->chg_fet_closed = false;
+            rt->dsg_fet_closed = false;
+            return BMS_PARALLEL_TX_SN_104_106;
+        }
+        pc->arb_init_cnt++;
+        if (pc->arb_init_cnt >= 20U) {
+            pc->arb_state    = 0U;
+            pc->arb_init_cnt = 0U;
+            rt->parallel_sid = role;
+        }
+        return BMS_PARALLEL_TX_SN_104_106;
+    }
+
+    if (rt->parallel_sid == BMS_CAN_SID_MASTER) {
+        if (pc->arb_state == 0U) {
+            if (pc->arb_init_cnt > 14U) {
+                pc->arb_init_cnt = 0U;
+                pc->arb_state    = 1U;
+                return BMS_PARALLEL_TX_NONE;
+            }
+            pc->arb_init_cnt++;
+            if (out_frame_a) {
+                pack_v30_cmd_101(pc, rt, prot, out_frame_a);
+                out_frame_a[0] = 0x47U;
+                out_frame_a[3] = 0U;
+                out_frame_a[4] = 0U;
+            }
+            return BMS_PARALLEL_TX_CMD_101;
+        }
+        if (pc->arb_state == 2U) {
+            pc->arb_init_cnt = 0U;
+            if (pc->master_join_retry_cnt < 12U) {
+                pc->master_join_retry_cnt++;
+                pc->master_join_failed = false;
+                if (out_frame_a) {
+                    pack_v30_cmd_101(pc, rt, prot, out_frame_a);
+                    out_frame_a[0] = 0x48U;
+                }
+                return BMS_PARALLEL_TX_CMD_101;
+            }
+            /* 0x0801131C..0x0801132E: timeout -> state 1, isolated, log 0xB5 */
+            pc->master_join_retry_cnt = 0U;
+            pc->arb_state             = 1U;
+            pc->master_join_failed    = true;
+            bms_event_log_record(0U, BMS_EVT_PARALLEL_MASTER_TMO);
+            return BMS_PARALLEL_TX_NONE;
+        }
+        /* state == 1 */
+        if (out_frame_a) {
+            pack_v30_cmd_101(pc, rt, prot, out_frame_a);
+            out_frame_a[0] = 0x47U;
+        }
+        return BMS_PARALLEL_TX_CMD_101;
+    }
+
+    if (rt->parallel_sid == BMS_CAN_SID_SLAVE) {
+        if (pc->arb_state == 0U) {
+            if (pc->arb_init_cnt > 14U) {
+                pc->arb_init_cnt = 0U;
+                pc->arb_state    = 1U;
+                return BMS_PARALLEL_TX_NONE;
+            }
+            pc->arb_init_cnt++;
+            bms_parallel_v30_pack_slave_status(rt, prot, ft, 0xC7U, out_frame_a, out_frame_b);
+            return BMS_PARALLEL_TX_SLAVE_102_103;
+        }
+        if (pc->arb_state == 2U) {
+            if (pc->slave_join_retry_cnt < 10U) {
+                pc->slave_join_retry_cnt++;
+                pc->slave_join_failed = false;
+                return BMS_PARALLEL_TX_NONE;
+            }
+            /* 0x080113C0..0x080113D8: timeout -> state 1, isolated, log 0xB7 */
+            pc->slave_join_retry_cnt = 0U;
+            pc->arb_state            = 1U;
+            pc->slave_join_failed    = true;
+            bms_event_log_record(0U, BMS_EVT_PARALLEL_SLAVE_TMO);
+            return BMS_PARALLEL_TX_NONE;
+        }
+        /* state == 1 (0x0801135C..0x0801138A): unconditionally pack 0x102 (0xC7) + 0x103
+         * even when slave_join_failed == true */
+        bms_parallel_v30_pack_slave_status(rt, prot, ft, 0xC7U, out_frame_a, out_frame_b);
+        return BMS_PARALLEL_TX_SLAVE_102_103;
+    }
+
+    return BMS_PARALLEL_TX_NONE;
 }

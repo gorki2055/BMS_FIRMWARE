@@ -964,8 +964,57 @@ int main(void) {
     assert((uint16_t)((d_tx->data[2] << 8) | d_tx->data[3]) == 0U && d_tx->data[4] == 1U);
     printf("PASS (Slave silent, Handover=0A, Master=35A, Slave=14A, Sum=49A, BothFull=STOP)\n");
 
+    /* Test 34: Parallel Arbitration Tie Cutoff, 0x104..0x106 SN TX, 0xB5/0xB7 Timeouts & Slave 0x102/0x103 TX */
+    printf("[Test 34] Parallel Arb Tie Cutoff, 0xB5/0xB7 Timeouts & Slave 0x102 TX... ");
+    bms_core_init(&ctx);
+    bms_parallel_init(&ctx);
+    ctx.can_sid = 0U;
+    ctx.switches.chg_mos_on = true;
+    ctx.switches.dsg_mos_on = true;
+
+    /* 34a. Identical serial tie -> MOSFETs OFF, can_sid stays 0, sends 0x104..0x106 */
+    bms_parallel_arbitration_step(&ctx, "6495-SPB24-006-A01", "6495-SPB24-006-A01", true);
+    assert(ctx.can_sid == 0U);
+    assert(ctx.switches.chg_mos_on == false && ctx.switches.dsg_mos_on == false);
+    const CanMessage_t *sn_tx = bms_can_get_last_tx();
+    assert(sn_tx != NULL && sn_tx->id == BMS_PARALLEL_CAN_ID_SN_2);
+
+    /* 34b. Master state==2 handshake timeout (12 retries + 1) -> state 1, master_join_failed, event 0xB5 */
+    ctx.can_sid = BMS_CAN_MASTER_SID;
+    ctx.role    = BMS_ROLE_MASTER;
+    bms_parallel_set_arb_state(2U);
+    for (int i = 0; i < 12; i++) {
+        bms_parallel_arbitration_step(&ctx, "6495-SPB24-006-A01", "6495-SPB24-006-A02", true);
+        assert(bms_parallel_get_manager()->arb_state == 2U);
+    }
+    bms_parallel_arbitration_step(&ctx, "6495-SPB24-006-A01", "6495-SPB24-006-A02", true);
+    assert(bms_parallel_get_manager()->arb_state == 1U);
+    assert(bms_parallel_get_manager()->master_join_failed == true);
+    assert(bms_storage_read_last_event(&snap) == 0 && snap.event_code == BMS_EVENT_PARALLEL_MASTER_TMO);
+
+    /* 34c. Slave state==2 handshake timeout (10 retries + 1) -> state 1, slave_join_failed, event 0xB7,
+     *      and on next tick in state==1 Slave STILL sends 0x102 (0xC7) + 0x103 */
+    ctx.can_sid = BMS_CAN_SLAVE_SID;
+    ctx.role    = BMS_ROLE_SLAVE;
+    ctx.telemetry.pack_voltage_mv = 75600U;
+    bms_parallel_set_arb_state(2U);
+    for (int i = 0; i < 10; i++) {
+        bms_parallel_arbitration_step(&ctx, "6495-SPB24-006-A02", "6495-SPB24-006-A01", true);
+        assert(bms_parallel_get_manager()->arb_state == 2U);
+    }
+    bms_parallel_arbitration_step(&ctx, "6495-SPB24-006-A02", "6495-SPB24-006-A01", true);
+    assert(bms_parallel_get_manager()->arb_state == 1U);
+    assert(bms_parallel_get_manager()->slave_join_failed == true);
+    assert(bms_storage_read_last_event(&snap) == 0 && snap.event_code == BMS_EVENT_PARALLEL_SLAVE_TMO);
+
+    uint32_t tx_before_slave_s1 = bms_can_get_tx_count();
+    bms_parallel_arbitration_step(&ctx, "6495-SPB24-006-A02", "6495-SPB24-006-A01", true);
+    assert(bms_can_get_tx_count() == tx_before_slave_s1 + 2U); /* 0x102 + 0x103 */
+    assert(bms_can_get_last_tx()->id == BMS_PARALLEL_CAN_ID_SLAVE_VI);
+    printf("PASS (Tie=MOS OFF, Master TMO=0xB5, Slave TMO=0xB7 + 0x102/0x103 TX)\n");
+
     printf("\n========================================================\n");
-    printf("[✔] All 33 BMS Firmware Unit Tests PASSED Successfully!\n");
+    printf("[✔] All 34 BMS Firmware Unit Tests PASSED Successfully!\n");
     printf("========================================================\n");
 
     return 0;

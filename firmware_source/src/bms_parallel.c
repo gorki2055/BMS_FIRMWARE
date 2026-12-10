@@ -6,6 +6,7 @@
 #include "bms_parallel.h"
 #include "bms_can.h"
 #include "bms_hal.h"
+#include "bms_storage.h"
 #include <string.h>
 
 static BmsParallelManager_t s_parallel_mgr;
@@ -29,8 +30,14 @@ void bms_parallel_evaluate_role(BmsContext_t *ctx, const char *local_sn, const c
      */
     int cmp = strcmp(local_sn, peer_sn);
     if (cmp == 0) {
+        /* FUN_0800c108 returns 2 -> FUN_08010f38 L11350-L11361:
+         * leave can_sid = 0 and turn OFF both CHG and DSG MOSFETs. */
         ctx->role = BMS_ROLE_STANDALONE;
         ctx->can_sid = 0U;
+        ctx->switches.chg_mos_on = false;
+        ctx->switches.dsg_mos_on = false;
+        bms_hal_set_chg_mos(false);
+        bms_hal_set_dsg_mos(false);
         return;
     }
 
@@ -419,4 +426,211 @@ bool bms_parallel_process_can_rx(BmsContext_t *ctx, uint32_t can_id, const uint8
 
 const BmsParallelManager_t *bms_parallel_get_manager(void) {
     return &s_parallel_mgr;
+}
+
+void bms_parallel_set_arb_state(uint8_t state) {
+    s_parallel_mgr.arb_state = state;
+}
+
+/**
+ * @brief Broadcast 24-byte local serial number across Standard 11-bit CAN IDs 0x104, 0x105, 0x106
+ * @note Reconstructed from FUN_0801ca08 (Flash 0x0801CA08, L20782-L20791).
+ */
+void bms_parallel_send_serial_frames(const char *local_sn) {
+    uint8_t sn_buf[24];
+    memset(sn_buf, 0, sizeof(sn_buf));
+    if (local_sn) {
+        size_t n = strlen(local_sn);
+        if (n > sizeof(sn_buf)) {
+            n = sizeof(sn_buf);
+        }
+        memcpy(sn_buf, local_sn, n);
+    }
+
+    const uint32_t ids[3] = {
+        BMS_PARALLEL_CAN_ID_SN_0,
+        BMS_PARALLEL_CAN_ID_SN_1,
+        BMS_PARALLEL_CAN_ID_SN_2
+    };
+    for (uint8_t i = 0U; i < 3U; i++) {
+        CanMessage_t msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.id  = ids[i];
+        msg.dlc = 8U;
+        memcpy(msg.data, &sn_buf[i * 8U], 8U);
+        bms_can_transmit(&msg);
+    }
+}
+
+/**
+ * @brief Transmit Slave internal parallel status (0x102) and pack V/I (0x103)
+ * @note Reconstructed from FUN_0801f044 (Flash 0x0801F044, L24328-L24440).
+ */
+void bms_parallel_send_slave_status(const BmsContext_t *ctx, uint8_t marker) {
+    if (!ctx) return;
+
+    CanMessage_t msg102;
+    memset(&msg102, 0, sizeof(msg102));
+    msg102.id      = BMS_PARALLEL_CAN_ID_SLAVE_STAT;
+    msg102.dlc     = 8U;
+    msg102.data[0] = marker; /* 0xC7 (199) or 0xC8 (200) */
+
+    uint8_t b1 = 0U;
+    if (ctx->switches.chg_mos_on) b1 |= 0x01U;
+    if (ctx->switches.dsg_mos_on) b1 |= 0x02U;
+    if (!master_charge_is_blocked(ctx)) b1 |= 0x04U;
+    if (!ctx->faults.bits.cell_uvp && !ctx->faults.bits.pack_uvp &&
+        !ctx->faults.bits.dsg_ocp1 && !ctx->faults.bits.dsg_ocp2 &&
+        !ctx->faults.bits.dsg_otp  && !ctx->faults.bits.dsg_utp &&
+        !ctx->faults.bits.mos_otp) {
+        b1 |= 0x08U;
+    }
+    msg102.data[1] = b1;
+
+    uint8_t b2 = 0U;
+    if (ctx->switches.cin_active) b2 |= 0x01U;
+    if (ctx->can_charger_present) b2 |= 0x20U;
+    if (ctx->faults.bits.cell_uvp || ctx->faults.bits.pack_uvp) b2 |= 0x40U;
+    if (ctx->faults.bits.cell_ovp || ctx->faults.bits.pack_ovp) b2 |= 0x80U;
+    msg102.data[2] = b2;
+
+    msg102.data[3] = ctx->telemetry.soc_pct;
+    msg102.data[4] = (uint8_t)(ctx->telemetry.max_temp_c + 40);
+    msg102.data[5] = (uint8_t)(ctx->telemetry.min_temp_c + 40);
+    bms_can_transmit(&msg102);
+
+    CanMessage_t msg103;
+    memset(&msg103, 0, sizeof(msg103));
+    msg103.id  = BMS_PARALLEL_CAN_ID_SLAVE_VI;
+    msg103.dlc = 8U;
+    uint32_t v_mv = ctx->telemetry.pack_voltage_mv;
+    int32_t  i_ma = ctx->telemetry.current_ma;
+    msg103.data[0] = (uint8_t)(v_mv & 0xFFU);
+    msg103.data[1] = (uint8_t)((v_mv >> 8) & 0xFFU);
+    msg103.data[2] = (uint8_t)((v_mv >> 16) & 0xFFU);
+    msg103.data[3] = (uint8_t)((v_mv >> 24) & 0xFFU);
+    msg103.data[4] = (uint8_t)((uint32_t)i_ma & 0xFFU);
+    msg103.data[5] = (uint8_t)(((uint32_t)i_ma >> 8) & 0xFFU);
+    msg103.data[6] = (uint8_t)(((uint32_t)i_ma >> 16) & 0xFFU);
+    msg103.data[7] = (uint8_t)(((uint32_t)i_ma >> 24) & 0xFFU);
+    bms_can_transmit(&msg103);
+}
+
+/**
+ * @brief Parallel arbitration & join-handshake timeout state machine
+ * @note Reconstructed strictly from FUN_08010f38 (decompiled L11330-L11464):
+ *       - Unassigned (can_sid == 0): sends 0x104..0x106; if peer_sn_ready:
+ *           * tie (cmp == 0) -> opens CHG & DSG MOSFETs, leaves can_sid = 0.
+ *           * non-tie -> after 20 ticks assigns 0x14 (Master) or 0x1D (Slave).
+ *         if !peer_sn_ready -> after 20 ticks falls back to standalone Master (0x14).
+ *       - Master (0x14):
+ *           * state 0: 15 ticks sending 0x101 (marker 0x47, cmd 0), then state 1.
+ *           * state 1: sends 0x101 (marker 0x47, slave_cmd, slave_sub_code).
+ *           * state 2: up to 12 retries sending 0x101 (marker 0x48); on timeout ->
+ *             state 1, master_join_failed = true, log event 0xB5.
+ *       - Slave (0x1D):
+ *           * state 0: 15 ticks sending 0x102 (0xC7) + 0x103, then state 1.
+ *           * state 1: unconditionally sends 0x102 (0xC7) + 0x103 even if slave_join_failed.
+ *           * state 2: up to 10 retries; on timeout -> state 1, slave_join_failed = true,
+ *             log event 0xB7.
+ */
+void bms_parallel_arbitration_step(BmsContext_t *ctx, const char *local_sn,
+                                   const char *peer_sn, bool peer_sn_ready) {
+    if (!ctx) return;
+
+    if (ctx->can_sid == 0U) {
+        bms_parallel_send_serial_frames(local_sn);
+
+        if (!peer_sn_ready || !local_sn || !peer_sn) {
+            /* L11342-L11348: no peer serial -> after 20 ticks default to Master (0x14) */
+            s_parallel_mgr.arb_init_cnt++;
+            if (s_parallel_mgr.arb_init_cnt >= 20U) {
+                s_parallel_mgr.arb_state    = 0U;
+                s_parallel_mgr.arb_init_cnt = 0U;
+                ctx->role    = BMS_ROLE_MASTER;
+                ctx->can_sid = BMS_CAN_MASTER_SID;
+                bms_can_init(ctx->can_sid);
+            }
+            return;
+        }
+
+        if (strcmp(local_sn, peer_sn) == 0) {
+            /* L11350-L11361: arbitration tie (FUN_0800c108 == 2) -> MOSFETs OFF, can_sid stays 0 */
+            ctx->switches.chg_mos_on = false;
+            ctx->switches.dsg_mos_on = false;
+            bms_hal_set_chg_mos(false);
+            bms_hal_set_dsg_mos(false);
+            return;
+        }
+
+        /* L11363-L11368: valid peer serial -> after 20 ticks latch Master (0x14) or Slave (0x1D) */
+        s_parallel_mgr.arb_init_cnt++;
+        if (s_parallel_mgr.arb_init_cnt >= 20U) {
+            s_parallel_mgr.arb_state    = 0U;
+            s_parallel_mgr.arb_init_cnt = 0U;
+            bms_parallel_evaluate_role(ctx, local_sn, peer_sn);
+        }
+        return;
+    }
+
+    if (ctx->can_sid == BMS_CAN_MASTER_SID) {
+        if (s_parallel_mgr.arb_state == 0U) {
+            if (s_parallel_mgr.arb_init_cnt > 14U) {
+                s_parallel_mgr.arb_init_cnt = 0U;
+                s_parallel_mgr.arb_state    = 1U;
+                return;
+            }
+            s_parallel_mgr.arb_init_cnt++;
+            bms_parallel_send_master_cmd(ctx, 0x47U, 0U, 0U);
+            return;
+        }
+        if (s_parallel_mgr.arb_state == 2U) {
+            s_parallel_mgr.arb_init_cnt = 0U;
+            if (s_parallel_mgr.master_join_retry_cnt < 12U) {
+                s_parallel_mgr.master_join_retry_cnt++;
+                bms_parallel_send_master_cmd(ctx, 0x48U,
+                                             s_parallel_mgr.slave_cmd,
+                                             s_parallel_mgr.slave_sub_code);
+                s_parallel_mgr.master_join_failed = false;
+                return;
+            }
+            /* L11401-L11409: Master join handshake timeout -> state 1, isolated, log 0xB5 */
+            s_parallel_mgr.master_join_retry_cnt = 0U;
+            s_parallel_mgr.arb_state             = 1U;
+            s_parallel_mgr.master_join_failed    = true;
+            (void)bms_storage_log_event(BMS_EVENT_PARALLEL_MASTER_TMO, ctx);
+            return;
+        }
+        /* state == 1 (L11411-L11418) */
+        bms_parallel_send_master_cmd(ctx, 0x47U,
+                                     s_parallel_mgr.slave_cmd,
+                                     s_parallel_mgr.slave_sub_code);
+    } else if (ctx->can_sid == BMS_CAN_SLAVE_SID) {
+        if (s_parallel_mgr.arb_state == 0U) {
+            if (s_parallel_mgr.arb_init_cnt > 14U) {
+                s_parallel_mgr.arb_init_cnt = 0U;
+                s_parallel_mgr.arb_state    = 1U;
+                return;
+            }
+            s_parallel_mgr.arb_init_cnt++;
+            bms_parallel_send_slave_status(ctx, 0xC7U);
+            return;
+        }
+        if (s_parallel_mgr.arb_state == 2U) {
+            if (s_parallel_mgr.slave_join_retry_cnt < 10U) {
+                s_parallel_mgr.slave_join_retry_cnt++;
+                s_parallel_mgr.slave_join_failed = false;
+                return;
+            }
+            /* L11437-L11445: Slave join handshake timeout -> state 1, isolated, log 0xB7 */
+            s_parallel_mgr.slave_join_retry_cnt = 0U;
+            s_parallel_mgr.arb_state            = 1U;
+            s_parallel_mgr.slave_join_failed    = true;
+            (void)bms_storage_log_event(BMS_EVENT_PARALLEL_SLAVE_TMO, ctx);
+            return;
+        }
+        /* state == 1 (L11446-L11455): even when slave_join_failed == true,
+         * Slave still sends 0x102 (0xC7) + 0x103 every tick. */
+        bms_parallel_send_slave_status(ctx, 0xC7U);
+    }
 }

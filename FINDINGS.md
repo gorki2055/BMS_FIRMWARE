@@ -323,5 +323,13 @@ A complete machine-code audit of all 526 functions in `output/firmware_app_0x080
   - **`Fault Index 21` (`0x15`, `FUN_080207fc`, counter `0x01D6`):** *Cell Sense Open-Wire / Extreme Voltage Imbalance* — Triggered when `max_cell_mv - min_cell_mv` exceeds the severe imbalance threshold due to a broken sense harness wire, blown balance trace, or shorted cell.
   - **`Event 0x32` (`FUN_080097a4`):** *AFE Protection Latch Timeout* — Triggered when an AFE fault state remains latched for $>21,600$ / $64,801$ ticks, invoking an automatic AFE state recovery reset (`FUN_0800b2a8()`).
 
+### 11.11 Cell Voltage Imbalance (`>= 0.50 V`) & Temperature Difference (`> 15 °C`) Flags
+- **Cell Voltage Imbalance (`FUN_080109cc` @ `0x080109CC`, V3.0 `bms_core.c`):**
+  - **Threshold & Debounce:** Compares `max_cell_v - min_cell_v` against `0.50 V` (`0x3f000000` / `V30_CORE_CELL_IMBALANCE_V`). Sets `cell_imbalance` (`pcVar1[8]`, CAN status bit `0x08`) after `6` consecutive ticks (`> 5`), and clears it after `6` consecutive ticks `< 0.50 V`.
+  - **Related `0.50 V` Guards:** `FUN_0800a140` region (`decompiled/bms_firmware_decompiled.c#L2886-L2897`) aborts an active sequence if `max_cell_v - min_cell_v > 0.50 V`, and `FUN_08015b28` caller (`L15549-L15556`) requires `< 0.50 V` delta before clearing the fault state.
+- **Temperature Difference (`> 15 °C`, `FUN_080109cc` @ `0x080109CC`, V3.0 `bms_core.c`):**
+  - **Threshold & Timing:** Compares `max_temp_c - min_temp_c` against `15 °C` (`>= 16 °C`, `< 0x10` clears / `V30_CORE_TEMP_DIFF_MAX_C = 15`). Unlike voltage/OT/UT protections, it has **0-tick debounce** (sets and clears immediately in 1 sample).
+  - **Action:** Sets `temp_diff` (`pcVar1[9]`, CAN status bit `0x20` at `0x0801B8D4` in V3.0) as a status/alarm flag only — **it does not turn off the CHG or DSG MOSFETs by itself**. (In V3.0, `bms_ntc_median_filter` also drops isolated single-sensor spikes `>= 20 °C` when `>= 3` valid NTCs exist before `temp_diff` is evaluated.)
+
 
 

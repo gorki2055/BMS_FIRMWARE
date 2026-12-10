@@ -37,3 +37,6 @@ build/
 ghidra_project/**/*.bak
 ghidra_project/**/~*
 
+# Local practice files
+practice/
+

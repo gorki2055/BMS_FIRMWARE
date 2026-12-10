@@ -59,6 +59,14 @@ typedef struct {
   bool peer_dsg_mos_fault; /**< 0x200206B1: 0x102 byte 1 bit 5 */
   int16_t peer_max_temp_c; /**< 0x200206C4: 0x102 byte 4 - 40 */
   int16_t peer_min_temp_c; /**< 0x200206C8: 0x102 byte 5 - 40 */
+
+  /* Arbitration & handshake timeout state (FUN_08010f38 @ L11330-L11464) */
+  uint8_t arb_state;             /**< iVar1+0x05: 0=init burst, 1=steady, 2=join handshake */
+  uint8_t arb_init_cnt;          /**< iVar1+0x06: 0..15 init burst / 0..20 arb fallback */
+  uint8_t master_join_retry_cnt; /**< iVar1+0x07: 0..12 retries -> event 0xB5 */
+  uint8_t slave_join_retry_cnt;  /**< iVar1+0x08: 0..10 retries -> event 0xB7 */
+  bool master_join_failed;       /**< iVar1+0x25: Master join handshake timed out */
+  bool slave_join_failed;        /**< iVar1+0x27: Slave join handshake timed out (isolated) */
 } BmsParallelManager_t;
 
 /* Internal Multi-Pack Parallel Bus Frame IDs (reconstructed from FUN_0801ca08 /
@@ -74,11 +82,22 @@ typedef struct {
   0x00000102UL /* Slave -> Master status (FUN_0801f044) */
 #define BMS_PARALLEL_CAN_ID_SLAVE_VI                                           \
   0x00000103UL /* Slave -> Master voltage/current (FUN_0801f044) */
+#define BMS_PARALLEL_CAN_ID_SN_0                                               \
+  0x00000104UL /* Serial number bytes 0..7 (FUN_0801ca08) */
+#define BMS_PARALLEL_CAN_ID_SN_1                                               \
+  0x00000105UL /* Serial number bytes 8..15 (FUN_0801ca08) */
+#define BMS_PARALLEL_CAN_ID_SN_2                                               \
+  0x00000106UL /* Serial number bytes 16..23 (FUN_0801ca08) */
 
 /* Function Prototypes */
 void bms_parallel_init(BmsContext_t *ctx);
 void bms_parallel_evaluate_role(BmsContext_t *ctx, const char *local_sn,
                                 const char *peer_sn);
+void bms_parallel_send_serial_frames(const char *local_sn);
+void bms_parallel_send_slave_status(const BmsContext_t *ctx, uint8_t marker);
+void bms_parallel_arbitration_step(BmsContext_t *ctx, const char *local_sn,
+                                   const char *peer_sn, bool peer_sn_ready);
+void bms_parallel_set_arb_state(uint8_t state);
 void bms_parallel_process_tick(BmsContext_t *ctx);
 void bms_parallel_process_charge_tick(BmsContext_t *ctx);
 bool bms_parallel_request_switch(BmsContext_t *ctx, uint8_t target_pack_id);
